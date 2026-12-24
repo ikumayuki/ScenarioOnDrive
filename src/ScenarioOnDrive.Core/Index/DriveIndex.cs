@@ -1,0 +1,365 @@
+using System;
+using System.Collections.Generic;
+using System.Linq;
+using System.Runtime.Serialization;
+using ScenarioOnDrive.Core.Paths;
+
+namespace ScenarioOnDrive.Core.Index
+{
+    public static class DriveMimeTypes
+    {
+        public const string Folder = "application/vnd.google-apps.folder";
+        public const string Shortcut = "application/vnd.google-apps.shortcut";
+    }
+
+    [DataContract]
+    public sealed class DriveIndexEntry
+    {
+        [DataMember(Name = "fileId")]
+        public string FileId { get; set; } = string.Empty;
+
+        [DataMember(Name = "name")]
+        public string Name { get; set; } = string.Empty;
+
+        [DataMember(Name = "parentId")]
+        public string ParentId { get; set; } = string.Empty;
+
+        [DataMember(Name = "virtualPath")]
+        public string VirtualPath { get; set; } = string.Empty;
+
+        [DataMember(Name = "mimeType")]
+        public string MimeType { get; set; } = string.Empty;
+
+        [DataMember(Name = "size")]
+        public long Size { get; set; }
+
+        [DataMember(Name = "modifiedTimeUtc")]
+        public string ModifiedTimeUtc { get; set; } = string.Empty;
+
+        [DataMember(Name = "md5Checksum")]
+        public string Md5Checksum { get; set; } = string.Empty;
+
+        [DataMember(Name = "shortcutTargetId")]
+        public string ShortcutTargetId { get; set; } = string.Empty;
+
+        [DataMember(Name = "shortcutTargetMimeType")]
+        public string ShortcutTargetMimeType { get; set; } = string.Empty;
+
+        [DataMember(Name = "resourceKey")]
+        public string ResourceKey { get; set; } = string.Empty;
+
+        public bool IsFolder =>
+            string.Equals(MimeType, DriveMimeTypes.Folder, StringComparison.OrdinalIgnoreCase) ||
+            (IsShortcut && string.Equals(ShortcutTargetMimeType, DriveMimeTypes.Folder, StringComparison.OrdinalIgnoreCase));
+
+        public bool IsShortcut =>
+            string.Equals(MimeType, DriveMimeTypes.Shortcut, StringComparison.OrdinalIgnoreCase);
+
+        public string EffectiveFileId =>
+            IsShortcut && !string.IsNullOrEmpty(ShortcutTargetId) ? ShortcutTargetId : FileId;
+    }
+
+    [DataContract]
+    public sealed class DriveDuplicateWarning
+    {
+        [DataMember(Name = "virtualPath")]
+        public string VirtualPath { get; set; } = string.Empty;
+
+        [DataMember(Name = "selectedFileId")]
+        public string SelectedFileId { get; set; } = string.Empty;
+
+        [DataMember(Name = "shadowedFileId")]
+        public string ShadowedFileId { get; set; } = string.Empty;
+    }
+
+    [DataContract]
+    public sealed class DriveIndexData
+    {
+        [DataMember(Name = "rootFolderId")]
+        public string RootFolderId { get; set; } = string.Empty;
+
+        [DataMember(Name = "startPageToken")]
+        public string StartPageToken { get; set; } = string.Empty;
+
+        [DataMember(Name = "lastSyncedUtc")]
+        public string LastSyncedUtc { get; set; } = string.Empty;
+
+        [DataMember(Name = "entries")]
+        public List<DriveIndexEntry> Entries { get; set; } = new List<DriveIndexEntry>();
+
+        [DataMember(Name = "duplicateWarnings")]
+        public List<DriveDuplicateWarning> DuplicateWarnings { get; set; } = new List<DriveDuplicateWarning>();
+    }
+
+    /// <summary>
+    /// Fast in-memory case-insensitive virtual filesystem index over Google Drive metadata.
+    /// Resolves Drive duplicate names (newest modifiedTime wins) and Drive shortcuts with cycle detection.
+    /// </summary>
+    public sealed class DriveIndex
+    {
+        private readonly DriveIndexData _data;
+        private readonly Dictionary<string, DriveIndexEntry> _byPath = new Dictionary<string, DriveIndexEntry>(StringComparer.OrdinalIgnoreCase);
+        private readonly Dictionary<string, DriveIndexEntry> _byId = new Dictionary<string, DriveIndexEntry>(StringComparer.OrdinalIgnoreCase);
+        private readonly Dictionary<string, List<DriveIndexEntry>> _childrenByFolder = new Dictionary<string, List<DriveIndexEntry>>(StringComparer.OrdinalIgnoreCase);
+
+        public DriveIndex(DriveIndexData data)
+        {
+            _data = data ?? new DriveIndexData();
+            if (_data.Entries == null) _data.Entries = new List<DriveIndexEntry>();
+            if (_data.DuplicateWarnings == null) _data.DuplicateWarnings = new List<DriveDuplicateWarning>();
+            RebuildLookup();
+        }
+
+        public DriveIndexData Data => _data;
+        public string RootFolderId => _data.RootFolderId;
+        public string StartPageToken => _data.StartPageToken;
+        public string LastSyncedUtc => _data.LastSyncedUtc;
+        public IReadOnlyList<DriveDuplicateWarning> DuplicateWarnings => _data.DuplicateWarnings;
+
+        public IEnumerable<DriveIndexEntry> AllFiles =>
+            _byPath.Values.Where(e => !e.IsFolder);
+
+        public IEnumerable<DriveIndexEntry> AllEntries => _byPath.Values;
+
+        public void RebuildLookup()
+        {
+            _byPath.Clear();
+            _byId.Clear();
+            _childrenByFolder.Clear();
+            _data.DuplicateWarnings.Clear();
+
+            foreach (DriveIndexEntry entry in _data.Entries)
+            {
+                if (entry == null || string.IsNullOrEmpty(entry.FileId))
+                {
+                    continue;
+                }
+                _byId[entry.FileId] = entry;
+
+                string normalized = BvePathNormalizer.NormalizeRelativePath(entry.VirtualPath);
+                if (string.IsNullOrEmpty(normalized))
+                {
+                    continue;
+                }
+                entry.VirtualPath = normalized;
+
+                DriveIndexEntry existing;
+                if (_byPath.TryGetValue(normalized, out existing))
+                {
+                    if (CompareModifiedTime(entry.ModifiedTimeUtc, existing.ModifiedTimeUtc) >= 0)
+                    {
+                        _data.DuplicateWarnings.Add(new DriveDuplicateWarning
+                        {
+                            VirtualPath = normalized,
+                            SelectedFileId = entry.FileId,
+                            ShadowedFileId = existing.FileId
+                        });
+                        _byPath[normalized] = entry;
+                    }
+                    else
+                    {
+                        _data.DuplicateWarnings.Add(new DriveDuplicateWarning
+                        {
+                            VirtualPath = normalized,
+                            SelectedFileId = existing.FileId,
+                            ShadowedFileId = entry.FileId
+                        });
+                    }
+                }
+                else
+                {
+                    _byPath[normalized] = entry;
+                }
+            }
+
+            foreach (DriveIndexEntry entry in _byPath.Values)
+            {
+                string parentDir = BvePathNormalizer.GetDirectoryName(entry.VirtualPath);
+                List<DriveIndexEntry> list;
+                if (!_childrenByFolder.TryGetValue(parentDir, out list))
+                {
+                    list = new List<DriveIndexEntry>();
+                    _childrenByFolder[parentDir] = list;
+                }
+                list.Add(entry);
+            }
+        }
+
+        public bool TryGetByPath(string virtualPath, out DriveIndexEntry entry)
+        {
+            entry = null;
+            string normalized = BvePathNormalizer.NormalizeRelativePath(virtualPath);
+            if (string.IsNullOrEmpty(normalized))
+            {
+                return false;
+            }
+            return _byPath.TryGetValue(normalized, out entry);
+        }
+
+        public bool TryGetById(string fileId, out DriveIndexEntry entry)
+        {
+            entry = null;
+            if (string.IsNullOrEmpty(fileId))
+            {
+                return false;
+            }
+            return _byId.TryGetValue(fileId, out entry);
+        }
+
+        /// <summary>
+        /// Follows shortcut chains with cycle protection.
+        /// Returns the target entry if known in the index, otherwise the entry itself (with EffectiveFileId still usable).
+        /// </summary>
+        public DriveIndexEntry ResolveShortcut(DriveIndexEntry entry)
+        {
+            if (entry == null)
+            {
+                return null;
+            }
+            var visited = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+            DriveIndexEntry current = entry;
+            while (current.IsShortcut && !string.IsNullOrEmpty(current.ShortcutTargetId))
+            {
+                if (!visited.Add(current.FileId))
+                {
+                    // Cycle detected.
+                    return null;
+                }
+                DriveIndexEntry target;
+                if (_byId.TryGetValue(current.ShortcutTargetId, out target))
+                {
+                    current = target;
+                }
+                else
+                {
+                    // Target lives outside indexed subtree; caller can still fetch by EffectiveFileId.
+                    return current;
+                }
+            }
+            return current;
+        }
+
+        public bool FolderExists(string virtualFolderPath)
+        {
+            string normalized = (virtualFolderPath ?? string.Empty).Replace('/', '\\').Trim('\\');
+            if (normalized.Length == 0)
+            {
+                return _byPath.Count > 0;
+            }
+            DriveIndexEntry entry;
+            if (_byPath.TryGetValue(normalized, out entry) && entry.IsFolder)
+            {
+                return true;
+            }
+            return _childrenByFolder.ContainsKey(normalized);
+        }
+
+        public IList<DriveIndexEntry> GetDirectChildren(string virtualFolderPath)
+        {
+            string normalized = (virtualFolderPath ?? string.Empty).Replace('/', '\\').Trim('\\');
+            List<DriveIndexEntry> list;
+            if (_childrenByFolder.TryGetValue(normalized, out list))
+            {
+                return list;
+            }
+            return new List<DriveIndexEntry>();
+        }
+
+        public IList<DriveIndexEntry> GetFilesUnderFolder(string virtualFolderPath, bool recursive = true)
+        {
+            string normalized = (virtualFolderPath ?? string.Empty).Replace('/', '\\').Trim('\\');
+            var result = new List<DriveIndexEntry>();
+
+            if (!recursive)
+            {
+                foreach (DriveIndexEntry child in GetDirectChildren(normalized))
+                {
+                    if (!child.IsFolder)
+                    {
+                        result.Add(child);
+                    }
+                }
+                return result;
+            }
+
+            foreach (DriveIndexEntry entry in _byPath.Values)
+            {
+                if (entry.IsFolder)
+                {
+                    continue;
+                }
+                if (string.IsNullOrEmpty(normalized) || BvePathNormalizer.IsSubPathOf(entry.VirtualPath, normalized))
+                {
+                    result.Add(entry);
+                }
+            }
+            return result;
+        }
+
+        private static readonly HashSet<string> KnownNonScenarioFileNames = new HashSet<string>(StringComparer.OrdinalIgnoreCase)
+        {
+            "map.txt", "vehicle.txt", "panel.txt", "sound.txt", "sounds.txt", "sounds3d.txt",
+            "structures.txt", "structure.txt", "stations.txt", "station.txt",
+            "signals.txt", "signal.txt", "beacons.txt", "beacon.txt",
+            "readme.txt", "license.txt", "changelog.txt", "history.txt", "manual.txt",
+            "detailmodules.txt", "detailmodulesx64.txt", "atsmotorconfig.txt", "notch.txt",
+            "parameters.txt", "performance.txt", "はじめに.txt", "readme_jp.txt"
+        };
+
+        private static readonly HashSet<string> KnownAssetFolderNames = new HashSet<string>(StringComparer.OrdinalIgnoreCase)
+        {
+            "ats", "ats32", "ats64", "plugin", "plugins", "bveexplugins", "atsexplugins",
+            "mapplugins", "vehicleplugins", "detailmanager", "sounds", "sound",
+            "structures", "structure", "textures", "texture", "models", "panel", "images", "bveex.richload"
+        };
+
+        public IList<DriveIndexEntry> FindScenarioCandidates(bool filterKnownNonScenarios = false)
+        {
+            return _byPath.Values
+                .Where(e => !e.IsFolder &&
+                            string.Equals(BvePathNormalizer.GetExtension(e.VirtualPath), ".txt", StringComparison.OrdinalIgnoreCase) &&
+                            (!filterKnownNonScenarios || IsLikelyScenarioCandidate(e.VirtualPath)))
+                .OrderBy(e => e.VirtualPath, StringComparer.OrdinalIgnoreCase)
+                .ToList();
+        }
+
+        private static bool IsLikelyScenarioCandidate(string virtualPath)
+        {
+            string fileName = BvePathNormalizer.GetFileName(virtualPath);
+            if (KnownNonScenarioFileNames.Contains(fileName))
+            {
+                return false;
+            }
+            if (fileName.StartsWith("readme", StringComparison.OrdinalIgnoreCase) ||
+                fileName.StartsWith("license", StringComparison.OrdinalIgnoreCase) ||
+                fileName.StartsWith("detailmodules", StringComparison.OrdinalIgnoreCase))
+            {
+                return false;
+            }
+            string dir = BvePathNormalizer.GetDirectoryName(virtualPath);
+            if (!string.IsNullOrEmpty(dir))
+            {
+                foreach (string seg in dir.Split('\\'))
+                {
+                    if (KnownAssetFolderNames.Contains(seg))
+                    {
+                        return false;
+                    }
+                }
+            }
+            return true;
+        }
+
+        public static int CompareModifiedTime(string leftIso, string rightIso)
+        {
+            DateTimeOffset leftDt;
+            DateTimeOffset rightDt;
+            bool hasLeft = DateTimeOffset.TryParse(leftIso ?? string.Empty, out leftDt);
+            bool hasRight = DateTimeOffset.TryParse(rightIso ?? string.Empty, out rightDt);
+            if (hasLeft && hasRight) return leftDt.CompareTo(rightDt);
+            if (hasLeft) return 1;
+            if (hasRight) return -1;
+            return string.Compare(leftIso, rightIso, StringComparison.Ordinal);
+        }
+    }
+}

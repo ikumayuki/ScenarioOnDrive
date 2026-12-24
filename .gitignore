@@ -1,0 +1,12 @@
+bin/
+obj/
+.vs/
+*.user
+*.suo
+*.cache
+*.log
+*.part
+credentials.json
+token.dat
+token.json
+test-output/

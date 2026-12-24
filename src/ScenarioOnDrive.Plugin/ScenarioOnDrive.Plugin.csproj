@@ -1,0 +1,22 @@
+<Project Sdk="Microsoft.NET.Sdk">
+  <PropertyGroup>
+    <TargetFramework>net48</TargetFramework>
+    <UseWindowsForms>true</UseWindowsForms>
+    <PlatformTarget>AnyCPU</PlatformTarget>
+    <RootNamespace>ScenarioOnDrive.Plugin</RootNamespace>
+    <AssemblyName>ScenarioOnDrive.Plugin</AssemblyName>
+  </PropertyGroup>
+
+  <ItemGroup>
+    <!-- Do not copy BveEX host assemblies into Extensions output folder -->
+    <PackageReference Include="BveEx.PluginHost" Version="2.1.0">
+      <ExcludeAssets>runtime</ExcludeAssets>
+      <PrivateAssets>all</PrivateAssets>
+    </PackageReference>
+    <PackageReference Include="BveEx.CoreExtensions" Version="2.0.8">
+      <ExcludeAssets>runtime</ExcludeAssets>
+      <PrivateAssets>all</PrivateAssets>
+    </PackageReference>
+    <Reference Include="System.Runtime.Serialization" />
+  </ItemGroup>
+</Project>
