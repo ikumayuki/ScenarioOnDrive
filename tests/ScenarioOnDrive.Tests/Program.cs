@@ -39,6 +39,7 @@ namespace ScenarioOnDrive.Tests
                 AsyncTest("DependencyResolver_FullGraphArchAndGuards", TestDependencyResolver),
                 AsyncTest("DependencyResolver_CircularIncludeTerminates", TestCircularInclude),
                 AsyncTest("DependencyResolver_ParallelModelsProgressAndBudget", TestDependencyResolverParallelAndBudget),
+                AsyncTest("DependencyResolver_MotorNoiseApostrophesAndSharedMapVars", TestMotorNoiseApostrophesAndSharedMapVars),
                 SyncTest("DllInspector_TrustNewAndModified", TestDllInspector),
                 SyncTest("SessionCacheManager_IsolationPendingDeleteAndLru", TestSessionCacheManager),
                 SyncTest("DriveUrlParser_ExtractsIds", TestDriveUrlParser),
@@ -496,6 +497,148 @@ namespace ScenarioOnDrive.Tests
             AssertContainsPath(plannedPaths, @"Models\tex5.png", "Oversized model still parsed even when skipped from prefetch cache");
             AssertTrue(!res.PrefetchedTextBytes.ContainsKey(@"Models\M5.x"), "Model larger than MaxSinglePrefetchBytes excluded from RAM cache");
             AssertTrue(res.Warnings.Any(w => w.Contains("M11.x")), "Unreadable model emits warning without aborting route");
+        }
+
+        private static async Task TestMotorNoiseApostrophesAndSharedMapVars()
+        {
+            // 1. Parser-level checks for literal apostrophes and MotorNoise
+            ParsedVehicleFile parsedVeh = BveReferenceParser.ParseVehicle(
+                "BveTs Vehicle 2.00\n" +
+                "MotorNoise = ..\\MotorNoise\\607\\MotorNoise.txt # comment\n" +
+                "Sound = ..\\Sound\\M1'\\Sound.txt ; trailing note\n");
+            AssertEqual(1, parsedVeh.MotorNoise.Count, "Vehicle MotorNoise extracted");
+            AssertEqual(@"..\MotorNoise\607\MotorNoise.txt", parsedVeh.MotorNoise[0], "MotorNoise relative path");
+            AssertEqual(1, parsedVeh.Sounds.Count, "Vehicle Sound with apostrophe parsed");
+            AssertEqual(@"..\Sound\M1'\Sound.txt", parsedVeh.Sounds[0], "Vehicle Sound apostrophe path intact");
+
+            IList<string> mnTables = BveReferenceParser.ParseMotorNoiseConfig(
+                "BveTs Motor Noise\n" +
+                "[Power]\n" +
+                "Volume = PowerVol.csv # accel vol\n" +
+                "Frequency = PowerFreq.csv\n" +
+                "[Brake]\n" +
+                "Volume = BrakeVol.csv ; regen vol\n" +
+                "Frequency = BrakeFreq.csv\n");
+            AssertEqual(4, mnTables.Count, "MotorNoise parses 4 CSV tables");
+            AssertContainsPath(mnTables, "PowerVol.csv", "PowerVol.csv");
+            AssertContainsPath(mnTables, "PowerFreq.csv", "PowerFreq.csv");
+            AssertContainsPath(mnTables, "BrakeVol.csv", "BrakeVol.csv");
+            AssertContainsPath(mnTables, "BrakeFreq.csv", "BrakeFreq.csv");
+
+            IList<string> structPaths = BveReferenceParser.ParseKeyPathList(
+                "BveTs Structure List 2.00\n" +
+                "m1, structures\\KEIKYU_mike\\Train\\1000SUS\\M1'.x\n" +
+                "m2, structures\\KEIKYU_mike\\Train\\hokusou7500\\M1'_3050.x # trailing comment\n" +
+                "m3, structures\\KEIKYU_mike\\Train\\hokusou7500\\M1'_3050u.x;semi comment\n" +
+                "m4, structures\\KEIKYU_mike\\Train\\hokusou7500\\M1'_3000.x, extraCol\n" +
+                "m5, 'structures\\quoted\\a.x' # quoted with comment\n");
+            AssertContainsPath(structPaths, @"structures\KEIKYU_mike\Train\1000SUS\M1'.x", "Bare apostrophe before ext");
+            AssertContainsPath(structPaths, @"structures\KEIKYU_mike\Train\hokusou7500\M1'_3050.x", "Apostrophe with # comment");
+            AssertContainsPath(structPaths, @"structures\KEIKYU_mike\Train\hokusou7500\M1'_3050u.x", "Apostrophe with ; comment");
+            AssertContainsPath(structPaths, @"structures\KEIKYU_mike\Train\hokusou7500\M1'_3000.x", "Apostrophe with extra CSV col");
+            AssertContainsPath(structPaths, @"structures\quoted\a.x", "Quoted path with comment");
+
+            // 2. End-to-end DependencyResolver check mimicking nanakuro_KTKH + vehicle MotorNoise
+            var files = new Dictionary<string, byte[]>(StringComparer.OrdinalIgnoreCase);
+            var entries = new List<DriveIndexEntry>();
+            Action<string, string, string> addText = (id, path, text) =>
+            {
+                byte[] b = Encoding.UTF8.GetBytes(text);
+                files[id] = b;
+                entries.Add(new DriveIndexEntry { FileId = id, Name = BvePathNormalizer.GetFileName(path), VirtualPath = path, Size = b.Length });
+            };
+            Action<string, string> addBin = (id, path) =>
+            {
+                byte[] b = new byte[] { 1, 2, 3 };
+                files[id] = b;
+                entries.Add(new DriveIndexEntry { FileId = id, Name = BvePathNormalizer.GetFileName(path), VirtualPath = path, Size = b.Length });
+            };
+
+            addText("sc", @"Scenarios\914D.txt",
+                "BveTs Scenario 2.00\n" +
+                "Route = nanakuro\\KTKH\\Map.txt\n" +
+                "Vehicle = Trains\\607\\607-1.txt\n");
+
+            addText("veh", @"Scenarios\Trains\607\607-1.txt",
+                "BveTs Vehicle 2.00\n" +
+                "MotorNoise = ..\\MotorNoise\\607\\MotorNoise.txt\n");
+            addText("mn", @"Scenarios\Trains\MotorNoise\607\MotorNoise.txt",
+                "[Power]\nVolume = PowerVol.csv\nFrequency = PowerFreq.csv\n[Brake]\nVolume = BrakeVol.csv\nFrequency = BrakeFreq.csv\n");
+            addText("pv", @"Scenarios\Trains\MotorNoise\607\PowerVol.csv", "Bvets Motor Noise Table 1.00\n");
+            addText("pf", @"Scenarios\Trains\MotorNoise\607\PowerFreq.csv", "Bvets Motor Noise Table 1.00\n");
+            addText("bv", @"Scenarios\Trains\MotorNoise\607\BrakeVol.csv", "Bvets Motor Noise Table 1.00\n");
+            addText("bf", @"Scenarios\Trains\MotorNoise\607\BrakeFreq.csv", "Bvets Motor Noise Table 1.00\n");
+
+            addText("map", @"Scenarios\nanakuro\KTKH\Map.txt",
+                "BveTs Map 2.02\n" +
+                "include 'vars.txt';\n" +
+                "Structure.Load($strList);\n" +
+                "$trainDir = '.';\n" +
+                "include 'tsutei_kido2.txt';\n" +
+                "$partFile = 'after_rebind_A.csv';\n" +
+                "include 'rebind_holder.txt';\n" +
+                "$partFile = 'after_rebind_B.csv';\n" +
+                "include 'rebind_holder2.txt';\n" +
+                "0; $ml = 'T-multi.txt'; Train.Add(\n" +
+                "  '914D(1)',\n" +
+                "  $ml,\n" +
+                "  'track1',\n" +
+                "  1\n" +
+                ");\n" +
+                "Train [ 'k]1' ] . Load ( 'T-spaced.txt' , 'track1' , -1 ) ;\n" +
+                "include 'sub\\' + 'concat_map.txt';\n");
+
+            addText("vars", @"Scenarios\nanakuro\KTKH\vars.txt",
+                "BveTs Map 2.02\n" +
+                "$strList = '914D_Structures.csv';\n");
+            addText("str", @"Scenarios\nanakuro\KTKH\914D_Structures.csv",
+                "BveTs Structure List 2.00\n" +
+                "a, structures\\KEIKYU_mike\\Train\\1000SUS\\M1'.x # note\n" +
+                "b, structures\\KEIKYU_mike\\Train\\hokusou7500\\M1'_3050.x;semi\n" +
+                "c, structures\\KEIKYU_mike\\Train\\hokusou7500\\M1'_3050u.x, extra\n" +
+                "d, structures\\KEIKYU_mike\\Train\\hokusou7500\\M1'_3000.x\n");
+            addBin("x1", @"Scenarios\nanakuro\KTKH\structures\KEIKYU_mike\Train\1000SUS\M1'.x");
+            addBin("x2", @"Scenarios\nanakuro\KTKH\structures\KEIKYU_mike\Train\hokusou7500\M1'_3050.x");
+            addBin("x3", @"Scenarios\nanakuro\KTKH\structures\KEIKYU_mike\Train\hokusou7500\M1'_3050u.x");
+            addBin("x4", @"Scenarios\nanakuro\KTKH\structures\KEIKYU_mike\Train\hokusou7500\M1'_3000.x");
+
+            addText("tsutei", @"Scenarios\nanakuro\KTKH\tsutei_kido2.txt",
+                "BveTs Map 2.02\n" +
+                "Train.Add('t1', $trainDir + '\\T-tsutei.txt', 'tr1', 1);\n");
+            addText("ttsutei", @"Scenarios\nanakuro\KTKH\T-tsutei.txt", "BveTs Train 1.00\n");
+
+            addText("rh1", @"Scenarios\nanakuro\KTKH\rebind_holder.txt", "BveTs Map 2.02\nStructure.Load($partFile);\n");
+            addText("rh2", @"Scenarios\nanakuro\KTKH\rebind_holder2.txt", "BveTs Map 2.02\nStructure.Load($partFile);\n");
+            addText("ra", @"Scenarios\nanakuro\KTKH\after_rebind_A.csv", "BveTs Structure List 2.00\n");
+            addText("rb", @"Scenarios\nanakuro\KTKH\after_rebind_B.csv", "BveTs Structure List 2.00\n");
+
+            addText("tmulti", @"Scenarios\nanakuro\KTKH\T-multi.txt", "BveTs Train 1.00\n");
+            addText("tspaced", @"Scenarios\nanakuro\KTKH\T-spaced.txt", "BveTs Train 1.00\n");
+            addText("concat", @"Scenarios\nanakuro\KTKH\sub\concat_map.txt", "BveTs Map 2.02\n");
+
+            var index = new DriveIndex(new DriveIndexData { RootFolderId = "root", Entries = entries });
+            var resolver = new DependencyResolver(index, new MemoryContentReader(files));
+            DriveIndexEntry scEntry;
+            index.TryGetByPath(@"Scenarios\914D.txt", out scEntry);
+            var res = await resolver.ResolveAsync(scEntry, new DependencyResolverOptions());
+            var paths = res.PlannedFiles.Select(f => f.VirtualPath).ToList();
+
+            AssertContainsPath(paths, @"Scenarios\Trains\MotorNoise\607\MotorNoise.txt", "MotorNoise.txt resolved");
+            AssertContainsPath(paths, @"Scenarios\Trains\MotorNoise\607\PowerVol.csv", "PowerVol.csv resolved");
+            AssertContainsPath(paths, @"Scenarios\Trains\MotorNoise\607\PowerFreq.csv", "PowerFreq.csv resolved");
+            AssertContainsPath(paths, @"Scenarios\Trains\MotorNoise\607\BrakeVol.csv", "BrakeVol.csv resolved");
+            AssertContainsPath(paths, @"Scenarios\Trains\MotorNoise\607\BrakeFreq.csv", "BrakeFreq.csv resolved");
+            AssertContainsPath(paths, @"Scenarios\nanakuro\KTKH\structures\KEIKYU_mike\Train\1000SUS\M1'.x", "M1'.x resolved");
+            AssertContainsPath(paths, @"Scenarios\nanakuro\KTKH\structures\KEIKYU_mike\Train\hokusou7500\M1'_3050.x", "M1'_3050.x resolved");
+            AssertContainsPath(paths, @"Scenarios\nanakuro\KTKH\structures\KEIKYU_mike\Train\hokusou7500\M1'_3050u.x", "M1'_3050u.x resolved");
+            AssertContainsPath(paths, @"Scenarios\nanakuro\KTKH\structures\KEIKYU_mike\Train\hokusou7500\M1'_3000.x", "M1'_3000.x resolved");
+            AssertContainsPath(paths, @"Scenarios\nanakuro\KTKH\T-tsutei.txt", "T-tsutei.txt resolved via parent $trainDir");
+            AssertContainsPath(paths, @"Scenarios\nanakuro\KTKH\after_rebind_A.csv", "Ordered rebind A resolved");
+            AssertContainsPath(paths, @"Scenarios\nanakuro\KTKH\after_rebind_B.csv", "Ordered rebind B resolved");
+            AssertContainsPath(paths, @"Scenarios\nanakuro\KTKH\T-multi.txt", "Multi-line Train.Add with ) in key and inline $ml resolved");
+            AssertContainsPath(paths, @"Scenarios\nanakuro\KTKH\T-spaced.txt", "Spaced Train['k]1'].Load resolved");
+            AssertContainsPath(paths, @"Scenarios\nanakuro\KTKH\sub\concat_map.txt", "include string concat with trailing backslash resolved");
+            AssertEqual(0, res.UnresolvedReferences.Count, "No unresolved references: " + string.Join("; ", res.UnresolvedReferences.Select(u => u.RawReference + ":" + u.Reason)));
         }
 
         private sealed class DelayedMemoryContentReader : IDriveContentReader

@@ -200,7 +200,8 @@ namespace ScenarioOnDrive.Core.Parser
                 {
                     result.RouteFolderPath = BvePathNormalizer.GetDirectoryName(mapEntry.VirtualPath);
                 }
-                await ProcessMapAsync(mapEntry, 0, options, result, state, addFile, parsedFiles, syncedPluginFolders, cancellationToken).ConfigureAwait(false);
+                var mapVariables = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase);
+                await ProcessMapAsync(mapEntry, 0, options, result, state, mapVariables, addFile, parsedFiles, syncedPluginFolders, cancellationToken).ConfigureAwait(false);
             }
 
             // Vehicles
@@ -288,6 +289,7 @@ namespace ScenarioOnDrive.Core.Parser
             DependencyResolverOptions options,
             DependencyResolutionResult result,
             ResolveState state,
+            Dictionary<string, string> mapVariables,
             Action<DriveIndexEntry> addFile,
             HashSet<string> parsedFiles,
             HashSet<string> syncedPluginFolders,
@@ -301,50 +303,57 @@ namespace ScenarioOnDrive.Core.Parser
 
             byte[] bytes = await ReadAndCacheAsync(mapEntry, result, state, cancellationToken).ConfigureAwait(false);
             string text = BveEncodingDetector.Decode(bytes).Text;
-            IList<ParsedReference> refs = BveReferenceParser.ParseMap(text);
+            IList<ParsedMapStatement> stmts = BveReferenceParser.ParseMapStatements(text);
 
-            var resolvedRefs = new List<Tuple<string, DriveIndexEntry>>();
+            // Pass 1: discover statically resolvable targets using a snapshot of variables so we can prefetch in parallel
+            // without polluting UnresolvedReferences or mutating live variable scope out of order.
+            var previewVars = new Dictionary<string, string>(mapVariables, StringComparer.OrdinalIgnoreCase);
             var toPrefetch = new List<DriveIndexEntry>();
 
-            foreach (ParsedReference r in refs)
+            foreach (ParsedMapStatement stmt in stmts)
             {
-                if (r.IsDynamic)
+                if (stmt.IsVariableAssignment)
                 {
-                    result.UnresolvedReferences.Add(new UnresolvedReferenceInfo
+                    string previewVal;
+                    if (BveReferenceParser.TryEvaluateMapExpression(stmt.Expression, previewVars, out previewVal))
                     {
-                        SourceFile = mapEntry.VirtualPath,
-                        RawReference = r.RawPath,
-                        Reason = $"Dynamic expression in {r.Kind} could not be statically resolved."
-                    });
-                    continue;
-                }
-
-                DriveIndexEntry target;
-                if (!TryResolveEntry(mapEntry.VirtualPath, r.RawPath, r.Kind, result, out target))
-                {
-                    continue;
-                }
-
-                string kindLower = r.Kind.ToLowerInvariant();
-                resolvedRefs.Add(Tuple.Create(kindLower, target));
-
-                if (!parsedFiles.Contains(target.VirtualPath))
-                {
-                    if (kindLower == "include" ||
-                        kindLower == "structure.load" ||
-                        kindLower == "sound.load" ||
-                        kindLower == "sound3d.load" ||
-                        kindLower.EndsWith("mapplugin.load"))
-                    {
-                        toPrefetch.Add(target);
+                        previewVars[stmt.VariableName] = previewVal;
                     }
-                    else if (kindLower == "train.add" || kindLower == "train.load")
+                    else
                     {
-                        string ext = BvePathNormalizer.GetExtension(target.VirtualPath);
-                        if (ext == ".txt" || ext == ".csv")
-                        {
-                            toPrefetch.Add(target);
-                        }
+                        previewVars.Remove(stmt.VariableName);
+                    }
+                    continue;
+                }
+
+                string previewPath;
+                if (!BveReferenceParser.TryEvaluateMapExpression(stmt.Expression, previewVars, out previewPath))
+                {
+                    continue;
+                }
+
+                DriveIndexEntry previewTarget;
+                if (!TryResolveExisting(mapEntry.VirtualPath, previewPath, out previewTarget) ||
+                    parsedFiles.Contains(previewTarget.VirtualPath))
+                {
+                    continue;
+                }
+
+                string kindLower = stmt.Kind.ToLowerInvariant();
+                if (kindLower == "include" ||
+                    kindLower == "structure.load" ||
+                    kindLower == "sound.load" ||
+                    kindLower == "sound3d.load" ||
+                    kindLower.EndsWith("mapplugin.load"))
+                {
+                    toPrefetch.Add(previewTarget);
+                }
+                else if (kindLower == "train.add" || kindLower == "train.load")
+                {
+                    string ext = BvePathNormalizer.GetExtension(previewTarget.VirtualPath);
+                    if (ext == ".txt" || ext == ".csv")
+                    {
+                        toPrefetch.Add(previewTarget);
                     }
                 }
             }
@@ -354,13 +363,46 @@ namespace ScenarioOnDrive.Core.Parser
                 await PrefetchBatchAsync(toPrefetch, result, state, cancellationToken).ConfigureAwait(false);
             }
 
-            foreach (Tuple<string, DriveIndexEntry> item in resolvedRefs)
+            // Pass 2: execute statements in exact order against the live shared variable dictionary so
+            // variables defined before or inside included maps propagate in both directions.
+            foreach (ParsedMapStatement stmt in stmts)
             {
-                string kindLower = item.Item1;
-                DriveIndexEntry target = item.Item2;
+                if (stmt.IsVariableAssignment)
+                {
+                    string val;
+                    if (BveReferenceParser.TryEvaluateMapExpression(stmt.Expression, mapVariables, out val))
+                    {
+                        mapVariables[stmt.VariableName] = val;
+                    }
+                    else
+                    {
+                        mapVariables.Remove(stmt.VariableName);
+                    }
+                    continue;
+                }
+
+                string rawPath;
+                if (!BveReferenceParser.TryEvaluateMapExpression(stmt.Expression, mapVariables, out rawPath))
+                {
+                    result.UnresolvedReferences.Add(new UnresolvedReferenceInfo
+                    {
+                        SourceFile = mapEntry.VirtualPath,
+                        RawReference = stmt.Expression,
+                        Reason = $"Dynamic expression in {stmt.Kind} could not be statically resolved."
+                    });
+                    continue;
+                }
+
+                DriveIndexEntry target;
+                if (!TryResolveEntry(mapEntry.VirtualPath, rawPath, stmt.Kind, result, out target))
+                {
+                    continue;
+                }
+
+                string kindLower = stmt.Kind.ToLowerInvariant();
                 if (kindLower == "include")
                 {
-                    await ProcessMapAsync(target, depth + 1, options, result, state, addFile, parsedFiles, syncedPluginFolders, cancellationToken).ConfigureAwait(false);
+                    await ProcessMapAsync(target, depth + 1, options, result, state, mapVariables, addFile, parsedFiles, syncedPluginFolders, cancellationToken).ConfigureAwait(false);
                 }
                 else if (kindLower == "structure.load")
                 {
@@ -541,6 +583,16 @@ namespace ScenarioOnDrive.Core.Parser
                 }
             }
 
+            var motorNoiseEntries = new List<DriveIndexEntry>();
+            foreach (string rel in veh.MotorNoise)
+            {
+                DriveIndexEntry mnEntry;
+                if (TryResolveEntry(vehEntry.VirtualPath, rel, "Vehicle.MotorNoise", result, out mnEntry))
+                {
+                    motorNoiseEntries.Add(mnEntry);
+                }
+            }
+
             string vehDir = BvePathNormalizer.GetDirectoryName(vehEntry.VirtualPath);
             string[] xmlCandidates =
             {
@@ -558,9 +610,10 @@ namespace ScenarioOnDrive.Core.Parser
                 }
             }
 
-            var vehBatch = new List<DriveIndexEntry>(panelEntries.Count + soundEntries.Count + xmlEntries.Count);
+            var vehBatch = new List<DriveIndexEntry>(panelEntries.Count + soundEntries.Count + motorNoiseEntries.Count + xmlEntries.Count);
             vehBatch.AddRange(panelEntries);
             vehBatch.AddRange(soundEntries);
+            vehBatch.AddRange(motorNoiseEntries);
             vehBatch.AddRange(xmlEntries);
             if (vehBatch.Count > 0)
             {
@@ -575,6 +628,11 @@ namespace ScenarioOnDrive.Core.Parser
             foreach (DriveIndexEntry soundEntry in soundEntries)
             {
                 await ProcessVehicleSoundAsync(soundEntry, result, state, addFile, parsedFiles, cancellationToken).ConfigureAwait(false);
+            }
+
+            foreach (DriveIndexEntry mnEntry in motorNoiseEntries)
+            {
+                await ProcessMotorNoiseAsync(mnEntry, result, state, addFile, parsedFiles, cancellationToken).ConfigureAwait(false);
             }
 
             var atsTargets = new List<string>(veh.AtsAny);
@@ -640,6 +698,24 @@ namespace ScenarioOnDrive.Core.Parser
             foreach (string rel in BveReferenceParser.ParseVehicleSoundConfig(BveEncodingDetector.Decode(bytes).Text))
             {
                 TryAddRelative(soundEntry.VirtualPath, rel, "Vehicle.SoundAsset", addFile, result);
+            }
+        }
+
+        private async Task ProcessMotorNoiseAsync(
+            DriveIndexEntry motorNoiseEntry,
+            DependencyResolutionResult result,
+            ResolveState state,
+            Action<DriveIndexEntry> addFile,
+            HashSet<string> parsedFiles,
+            CancellationToken cancellationToken)
+        {
+            if (!parsedFiles.Add(motorNoiseEntry.VirtualPath)) return;
+            addFile(motorNoiseEntry);
+
+            byte[] bytes = await ReadAndCacheAsync(motorNoiseEntry, result, state, cancellationToken).ConfigureAwait(false);
+            foreach (string rel in BveReferenceParser.ParseMotorNoiseConfig(BveEncodingDetector.Decode(bytes).Text))
+            {
+                TryAddRelative(motorNoiseEntry.VirtualPath, rel, "Vehicle.MotorNoiseTable", addFile, result);
             }
         }
 
@@ -1087,6 +1163,22 @@ namespace ScenarioOnDrive.Core.Parser
                 return true;
             }
             return false;
+        }
+
+        private bool TryResolveExisting(string sourceFile, string rawRef, out DriveIndexEntry entry)
+        {
+            entry = null;
+            string resolvedPath;
+            if (!BvePathNormalizer.TryResolveRelative(sourceFile, rawRef, out resolvedPath))
+            {
+                return false;
+            }
+            if (!_index.TryGetByPath(resolvedPath, out entry) || entry.IsFolder)
+            {
+                entry = null;
+                return false;
+            }
+            return true;
         }
 
         private bool TryResolveEntry(

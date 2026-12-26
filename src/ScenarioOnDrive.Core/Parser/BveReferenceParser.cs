@@ -53,9 +53,18 @@ namespace ScenarioOnDrive.Core.Parser
         public List<string> Parameters { get; set; } = new List<string>();
         public List<string> Panels { get; set; } = new List<string>();
         public List<string> Sounds { get; set; } = new List<string>();
+        public List<string> MotorNoise { get; set; } = new List<string>();
         public List<string> AtsAny { get; set; } = new List<string>();
         public List<string> Ats32 { get; set; } = new List<string>();
         public List<string> Ats64 { get; set; } = new List<string>();
+    }
+
+    public sealed class ParsedMapStatement
+    {
+        public bool IsVariableAssignment { get; set; }
+        public string VariableName { get; set; } = string.Empty;
+        public string Kind { get; set; } = string.Empty;
+        public string Expression { get; set; } = string.Empty;
     }
 
     public sealed class ParsedXModelResult
@@ -84,21 +93,19 @@ namespace ScenarioOnDrive.Core.Parser
             @"^\s*\$([A-Za-z_][A-Za-z0-9_]*)\s*=\s*(.+?)\s*;?\s*$",
             RegexOptions.Compiled);
 
-        private static readonly Regex IncludeRegex = new Regex(
-            @"\binclude\s*(?:\(\s*([^)]+)\s*\)|('(?:[^'\\]|\\.)*'|""(?:[^""\\]|\\.)*""|[^;\r\n]+))",
-            RegexOptions.IgnoreCase | RegexOptions.Compiled);
-
-        private static readonly Regex MapCallRegex = new Regex(
-            @"\b(Structure\.Load|Sound\.Load|Sound3D\.Load|Station\.Load|Signal\.Load|Beacon\.Load|BveEx\.MapPlugin\.Load|BveEx\.MapPlugin\.LoadAssembly|AtsEx\.MapPlugin\.Load|AtsEx\.MapPlugin\.LoadAssembly)\s*\(\s*([^)]+?)\s*\)",
-            RegexOptions.IgnoreCase | RegexOptions.Compiled);
-
-        private static readonly Regex TrainAddRegex = new Regex(
-            @"\bTrain\.Add\s*\(\s*([^)]+?)\s*\)",
-            RegexOptions.IgnoreCase | RegexOptions.Compiled);
-
-        private static readonly Regex TrainLoadRegex = new Regex(
-            @"\bTrain\s*\[[^\]]+\]\.Load\s*\(\s*([^)]+?)\s*\)",
-            RegexOptions.IgnoreCase | RegexOptions.Compiled);
+        private static readonly Dictionary<string, string> KnownMapCallKinds = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase)
+        {
+            { "Structure.Load", "Structure.Load" },
+            { "Sound.Load", "Sound.Load" },
+            { "Sound3D.Load", "Sound3D.Load" },
+            { "Station.Load", "Station.Load" },
+            { "Signal.Load", "Signal.Load" },
+            { "Beacon.Load", "Beacon.Load" },
+            { "BveEx.MapPlugin.Load", "BveEx.MapPlugin.Load" },
+            { "BveEx.MapPlugin.LoadAssembly", "BveEx.MapPlugin.LoadAssembly" },
+            { "AtsEx.MapPlugin.Load", "AtsEx.MapPlugin.Load" },
+            { "AtsEx.MapPlugin.LoadAssembly", "AtsEx.MapPlugin.LoadAssembly" }
+        };
 
         private static readonly Regex TextXTextureRegex = new Regex(
             @"TextureFilename\s*\{\s*""([^""]+)""",
@@ -294,6 +301,9 @@ namespace ScenarioOnDrive.Core.Parser
                     case "sound":
                         result.Sounds.Add(value);
                         break;
+                    case "motornoise":
+                        result.MotorNoise.Add(value);
+                        break;
                     case "ats":
                         result.AtsAny.Add(value);
                         break;
@@ -308,74 +318,469 @@ namespace ScenarioOnDrive.Core.Parser
             return result;
         }
 
-        public static IList<ParsedReference> ParseMap(string text)
+        public static IList<string> ParseMotorNoiseConfig(string text)
         {
-            var refs = new List<ParsedReference>();
-            var variables = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase);
-
+            var paths = new List<string>();
             foreach (string rawLine in SplitLines(text))
             {
-                string line = StripLineComment(rawLine, allowDoubleSlash: true, allowSemicolon: false).Trim();
-                if (line.Length == 0 || line.StartsWith("BveTs", StringComparison.OrdinalIgnoreCase))
+                string line = StripLineComment(rawLine, allowDoubleSlash: false, allowSemicolon: true).Trim();
+                if (line.Length == 0 || line.StartsWith("BveTs", StringComparison.OrdinalIgnoreCase) || line.StartsWith("["))
                 {
                     continue;
                 }
 
-                // Simple variable assignment: $var = 'path';
-                Match varMatch = VarAssignRegex.Match(line);
-                if (varMatch.Success)
+                Match m = KeyValueRegex.Match(line);
+                if (!m.Success) continue;
+
+                string key = m.Groups[1].Value.Trim().ToLowerInvariant();
+                string value = Unquote(m.Groups[2].Value.Trim());
+                if (string.IsNullOrWhiteSpace(value)) continue;
+
+                if (key == "volume" || key == "frequency")
                 {
-                    string varName = varMatch.Groups[1].Value;
-                    string expr = varMatch.Groups[2].Value.Trim();
+                    paths.Add(value);
+                }
+            }
+            return paths;
+        }
+
+        public static IList<ParsedReference> ParseMap(string text)
+        {
+            var variables = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase);
+            return ParseMap(text, variables);
+        }
+
+        public static IList<ParsedReference> ParseMap(string text, IDictionary<string, string> variables)
+        {
+            var refs = new List<ParsedReference>();
+            if (variables == null)
+            {
+                variables = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase);
+            }
+
+            foreach (ParsedMapStatement stmt in ParseMapStatements(text))
+            {
+                if (stmt.IsVariableAssignment)
+                {
                     string evaluated;
-                    if (TryEvaluatePathExpression(expr, variables, out evaluated))
+                    if (TryEvaluatePathExpression(stmt.Expression, variables, out evaluated))
                     {
-                        variables[varName] = evaluated;
+                        variables[stmt.VariableName] = evaluated;
                     }
                     else
                     {
-                        variables.Remove(varName);
-                    }
-                    continue;
-                }
-
-                foreach (Match inc in IncludeRegex.Matches(line))
-                {
-                    string expr = (inc.Groups[1].Success ? inc.Groups[1].Value : inc.Groups[2].Value).Trim();
-                    AddEvaluatedRef(refs, expr, variables, "include");
-                }
-
-                foreach (Match call in MapCallRegex.Matches(line))
-                {
-                    string kind = call.Groups[1].Value;
-                    string args = call.Groups[2].Value;
-                    List<string> argList = SplitArguments(args);
-                    if (argList.Count >= 1)
-                    {
-                        AddEvaluatedRef(refs, argList[0], variables, kind);
+                        variables.Remove(stmt.VariableName);
                     }
                 }
-
-                foreach (Match ta in TrainAddRegex.Matches(line))
+                else
                 {
-                    List<string> argList = SplitArguments(ta.Groups[1].Value);
-                    if (argList.Count >= 2)
-                    {
-                        AddEvaluatedRef(refs, argList[1], variables, "Train.Add");
-                    }
-                }
-
-                foreach (Match tl in TrainLoadRegex.Matches(line))
-                {
-                    List<string> argList = SplitArguments(tl.Groups[1].Value);
-                    if (argList.Count >= 1)
-                    {
-                        AddEvaluatedRef(refs, argList[0], variables, "Train.Load");
-                    }
+                    AddEvaluatedRef(refs, stmt.Expression, variables, stmt.Kind);
                 }
             }
 
             return refs;
+        }
+
+        public static IList<ParsedMapStatement> ParseMapStatements(string text)
+        {
+            var statements = new List<ParsedMapStatement>();
+            foreach (string rawStmt in SplitMapStatements(text))
+            {
+                string stmt = rawStmt.Trim();
+                if (stmt.Length == 0 || stmt.StartsWith("BveTs", StringComparison.OrdinalIgnoreCase))
+                {
+                    continue;
+                }
+
+                Match varMatch = VarAssignRegex.Match(stmt);
+                if (varMatch.Success)
+                {
+                    statements.Add(new ParsedMapStatement
+                    {
+                        IsVariableAssignment = true,
+                        VariableName = varMatch.Groups[1].Value,
+                        Expression = varMatch.Groups[2].Value.Trim()
+                    });
+                    continue;
+                }
+
+                ScanMapStatementCalls(stmt, statements);
+            }
+
+            return statements;
+        }
+
+        public static bool TryEvaluateMapExpression(string expr, IDictionary<string, string> variables, out string value)
+        {
+            return TryEvaluatePathExpression(
+                expr,
+                variables ?? new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase),
+                out value);
+        }
+
+        private static List<string> SplitMapStatements(string text)
+        {
+            var result = new List<string>();
+            var current = new StringBuilder();
+
+            foreach (string rawLine in SplitLines(text))
+            {
+                string line = StripLineComment(rawLine, allowDoubleSlash: true, allowSemicolon: false);
+                string trimmed = line.Trim();
+                if (trimmed.Length == 0)
+                {
+                    continue;
+                }
+                if (current.Length == 0 && trimmed.StartsWith("BveTs", StringComparison.OrdinalIgnoreCase))
+                {
+                    continue;
+                }
+
+                char quote = '\0';
+                for (int i = 0; i < line.Length; i++)
+                {
+                    char c = line[i];
+                    if (quote != '\0')
+                    {
+                        current.Append(c);
+                        if (c == '\\' && i + 1 < line.Length && quote == '"')
+                        {
+                            current.Append(line[++i]);
+                        }
+                        else if (c == quote)
+                        {
+                            quote = '\0';
+                        }
+                    }
+                    else
+                    {
+                        if ((c == '\'' || c == '"') && CanStartQuote(current))
+                        {
+                            quote = c;
+                            current.Append(c);
+                        }
+                        else if (c == ';')
+                        {
+                            string emitted = current.ToString().Trim();
+                            if (emitted.Length > 0)
+                            {
+                                result.Add(emitted);
+                            }
+                            current.Clear();
+                        }
+                        else
+                        {
+                            current.Append(c);
+                        }
+                    }
+                }
+
+                if (current.Length > 0 && current[current.Length - 1] != ' ')
+                {
+                    current.Append(' ');
+                }
+            }
+
+            string tail = current.ToString().Trim();
+            if (tail.Length > 0)
+            {
+                result.Add(tail);
+            }
+
+            return result;
+        }
+
+        private static void ScanMapStatementCalls(string stmt, List<ParsedMapStatement> output)
+        {
+            char quote = '\0';
+            int len = stmt.Length;
+
+            for (int i = 0; i < len; i++)
+            {
+                char c = stmt[i];
+                if (quote != '\0')
+                {
+                    if (c == '\\' && i + 1 < len && quote == '"')
+                    {
+                        i++;
+                    }
+                    else if (c == quote)
+                    {
+                        quote = '\0';
+                    }
+                    continue;
+                }
+
+                if ((c == '\'' || c == '"') && (i == 0 || IsQuoteStartBoundary(stmt[i - 1])))
+                {
+                    quote = c;
+                    continue;
+                }
+
+                if (!char.IsLetter(c))
+                {
+                    continue;
+                }
+                if (i > 0 && (char.IsLetterOrDigit(stmt[i - 1]) || stmt[i - 1] == '_' || stmt[i - 1] == '.'))
+                {
+                    continue;
+                }
+
+                // include directive: include 'file'; | include('file'); | include $dir + '\file';
+                if (MatchKeywordAt(stmt, i, "include"))
+                {
+                    int pos = SkipWhitespace(stmt, i + 7);
+                    if (pos < len)
+                    {
+                        char next = stmt[pos];
+                        if (next == '(')
+                        {
+                            string content;
+                            int endPos;
+                            if (TryExtractBalancedGroup(stmt, pos, '(', ')', out content, out endPos))
+                            {
+                                output.Add(new ParsedMapStatement
+                                {
+                                    Kind = "include",
+                                    Expression = content.Trim()
+                                });
+                                i = endPos;
+                                continue;
+                            }
+                        }
+                        else if (next == '\'' || next == '"' || next == '$' || char.IsLetterOrDigit(next) || next == '_')
+                        {
+                            output.Add(new ParsedMapStatement
+                            {
+                                Kind = "include",
+                                Expression = stmt.Substring(pos).Trim()
+                            });
+                            break;
+                        }
+                    }
+                }
+
+                // Train[trainKey].Load(filePath, trackKey, direction)
+                if (MatchKeywordAt(stmt, i, "Train"))
+                {
+                    int pos = SkipWhitespace(stmt, i + 5);
+                    if (pos < len && stmt[pos] == '[')
+                    {
+                        string keyContent;
+                        int bracketEnd;
+                        if (TryExtractBalancedGroup(stmt, pos, '[', ']', out keyContent, out bracketEnd))
+                        {
+                            pos = SkipWhitespace(stmt, bracketEnd + 1);
+                            if (pos < len && stmt[pos] == '.')
+                            {
+                                pos = SkipWhitespace(stmt, pos + 1);
+                                if (MatchKeywordAt(stmt, pos, "Load"))
+                                {
+                                    pos = SkipWhitespace(stmt, pos + 4);
+                                    string argsContent;
+                                    int parenEnd;
+                                    if (pos < len && stmt[pos] == '(' &&
+                                        TryExtractBalancedGroup(stmt, pos, '(', ')', out argsContent, out parenEnd))
+                                    {
+                                        List<string> argList = SplitArguments(argsContent);
+                                        if (argList.Count >= 1)
+                                        {
+                                            output.Add(new ParsedMapStatement
+                                            {
+                                                Kind = "Train.Load",
+                                                Expression = argList[0]
+                                            });
+                                        }
+                                        i = parenEnd;
+                                        continue;
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+
+                // Dotted calls: Train.Add(...), Structure.Load(...), Sound.Load(...), BveEx.MapPlugin.Load(...), etc.
+                string dottedName;
+                int afterName;
+                if (TryReadDottedIdentifier(stmt, i, out dottedName, out afterName))
+                {
+                    int openPos = SkipWhitespace(stmt, afterName);
+                    if (openPos < len && stmt[openPos] == '(')
+                    {
+                        if (string.Equals(dottedName, "Train.Add", StringComparison.OrdinalIgnoreCase))
+                        {
+                            string argsContent;
+                            int parenEnd;
+                            if (TryExtractBalancedGroup(stmt, openPos, '(', ')', out argsContent, out parenEnd))
+                            {
+                                List<string> argList = SplitArguments(argsContent);
+                                if (argList.Count >= 2)
+                                {
+                                    output.Add(new ParsedMapStatement
+                                    {
+                                        Kind = "Train.Add",
+                                        Expression = argList[1]
+                                    });
+                                }
+                                i = parenEnd;
+                                continue;
+                            }
+                        }
+                        else
+                        {
+                            string canonicalKind;
+                            if (KnownMapCallKinds.TryGetValue(dottedName, out canonicalKind))
+                            {
+                                string argsContent;
+                                int parenEnd;
+                                if (TryExtractBalancedGroup(stmt, openPos, '(', ')', out argsContent, out parenEnd))
+                                {
+                                    List<string> argList = SplitArguments(argsContent);
+                                    if (argList.Count >= 1)
+                                    {
+                                        output.Add(new ParsedMapStatement
+                                        {
+                                            Kind = canonicalKind,
+                                            Expression = argList[0]
+                                        });
+                                    }
+                                    i = parenEnd;
+                                    continue;
+                                }
+                            }
+                        }
+                    }
+
+                    i = Math.Max(i, afterName - 1);
+                }
+            }
+        }
+
+        private static bool MatchKeywordAt(string text, int startIndex, string keyword)
+        {
+            if (startIndex < 0 || startIndex + keyword.Length > text.Length)
+            {
+                return false;
+            }
+            if (string.Compare(text, startIndex, keyword, 0, keyword.Length, StringComparison.OrdinalIgnoreCase) != 0)
+            {
+                return false;
+            }
+            int after = startIndex + keyword.Length;
+            if (after < text.Length && (char.IsLetterOrDigit(text[after]) || text[after] == '_'))
+            {
+                return false;
+            }
+            return true;
+        }
+
+        private static bool TryReadDottedIdentifier(string text, int startIndex, out string normalized, out int endIndex)
+        {
+            normalized = null;
+            endIndex = startIndex;
+            var sb = new StringBuilder();
+            int pos = startIndex;
+            int len = text.Length;
+
+            while (pos < len)
+            {
+                int segStart = pos;
+                while (pos < len && (char.IsLetterOrDigit(text[pos]) || text[pos] == '_'))
+                {
+                    pos++;
+                }
+                if (pos == segStart)
+                {
+                    break;
+                }
+                if (sb.Length > 0)
+                {
+                    sb.Append('.');
+                }
+                sb.Append(text, segStart, pos - segStart);
+                endIndex = pos;
+
+                int wsEnd = SkipWhitespace(text, pos);
+                if (wsEnd < len && text[wsEnd] == '.')
+                {
+                    pos = SkipWhitespace(text, wsEnd + 1);
+                    continue;
+                }
+                break;
+            }
+
+            if (sb.Length == 0)
+            {
+                return false;
+            }
+            normalized = sb.ToString();
+            return true;
+        }
+
+        private static int SkipWhitespace(string text, int index)
+        {
+            while (index < text.Length && char.IsWhiteSpace(text[index]))
+            {
+                index++;
+            }
+            return index;
+        }
+
+        private static bool TryExtractBalancedGroup(
+            string text,
+            int openIndex,
+            char openChar,
+            char closeChar,
+            out string content,
+            out int closeIndex)
+        {
+            content = null;
+            closeIndex = -1;
+            if (openIndex < 0 || openIndex >= text.Length || text[openIndex] != openChar)
+            {
+                return false;
+            }
+
+            int depth = 1;
+            char quote = '\0';
+            for (int i = openIndex + 1; i < text.Length; i++)
+            {
+                char c = text[i];
+                if (quote != '\0')
+                {
+                    if (c == '\\' && i + 1 < text.Length && quote == '"')
+                    {
+                        i++;
+                    }
+                    else if (c == quote)
+                    {
+                        quote = '\0';
+                    }
+                }
+                else
+                {
+                    if ((c == '\'' || c == '"') && (i == openIndex + 1 || IsQuoteStartBoundary(text[i - 1])))
+                    {
+                        quote = c;
+                    }
+                    else if (c == openChar)
+                    {
+                        depth++;
+                    }
+                    else if (c == closeChar)
+                    {
+                        depth--;
+                        if (depth == 0)
+                        {
+                            content = text.Substring(openIndex + 1, i - openIndex - 1);
+                            closeIndex = i;
+                            return true;
+                        }
+                    }
+                }
+            }
+            return false;
         }
 
         public static IList<string> ParseKeyPathList(string text)
@@ -701,7 +1106,7 @@ namespace ScenarioOnDrive.Core.Parser
             return includeImages && ImageExtensions.Contains(ext);
         }
 
-        private static void AddEvaluatedRef(List<ParsedReference> refs, string expr, Dictionary<string, string> vars, string kind)
+        private static void AddEvaluatedRef(List<ParsedReference> refs, string expr, IDictionary<string, string> vars, string kind)
         {
             string evaluated;
             if (TryEvaluatePathExpression(expr, vars, out evaluated))
@@ -717,7 +1122,7 @@ namespace ScenarioOnDrive.Core.Parser
             }
         }
 
-        private static bool TryEvaluatePathExpression(string expr, Dictionary<string, string> vars, out string value)
+        private static bool TryEvaluatePathExpression(string expr, IDictionary<string, string> vars, out string value)
         {
             value = null;
             if (string.IsNullOrWhiteSpace(expr))
@@ -792,7 +1197,7 @@ namespace ScenarioOnDrive.Core.Parser
                 }
                 else
                 {
-                    if (c == '\'' || c == '"')
+                    if ((c == '\'' || c == '"') && IsOnlyWhitespace(current))
                     {
                         quote = c;
                         current.Append(c);
@@ -835,7 +1240,7 @@ namespace ScenarioOnDrive.Core.Parser
                 }
                 else
                 {
-                    if (c == '\'' || c == '"')
+                    if ((c == '\'' || c == '"') && IsOnlyWhitespace(current))
                     {
                         quote = c;
                         current.Append(c);
@@ -878,7 +1283,7 @@ namespace ScenarioOnDrive.Core.Parser
                 }
                 else
                 {
-                    if (c == '\'' || c == '"')
+                    if ((c == '\'' || c == '"') && (i == 0 || IsQuoteStartBoundary(line[i - 1])))
                     {
                         quote = c;
                     }
@@ -897,6 +1302,31 @@ namespace ScenarioOnDrive.Core.Parser
                 }
             }
             return line;
+        }
+
+        private static bool CanStartQuote(StringBuilder current)
+        {
+            return current.Length == 0 || IsQuoteStartBoundary(current[current.Length - 1]);
+        }
+
+        private static bool IsOnlyWhitespace(StringBuilder sb)
+        {
+            for (int i = 0; i < sb.Length; i++)
+            {
+                if (!char.IsWhiteSpace(sb[i]))
+                {
+                    return false;
+                }
+            }
+            return true;
+        }
+
+        private static bool IsQuoteStartBoundary(char prev)
+        {
+            return char.IsWhiteSpace(prev) ||
+                   prev == ',' || prev == '(' || prev == '[' ||
+                   prev == '=' || prev == '+' || prev == '|' ||
+                   prev == ':' || prev == ';';
         }
 
         private static IEnumerable<string> SplitWeightedAlternatives(string value)
