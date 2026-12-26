@@ -1,0 +1,138 @@
+name: Release
+
+on:
+  push:
+    tags:
+      - 'v*'
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  build-and-release:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-dotnet@v4
+        with:
+          dotnet-version: '8.0.x'
+
+      - name: Validate PowerShell scripts (PS 7 & Windows PowerShell 5.1)
+        shell: pwsh
+        run: |
+          $check = "foreach (`$s in @('scripts\install.ps1','scripts\uninstall.ps1')) { `$e = `$null; `$t = `$null; [void][System.Management.Automation.Language.Parser]::ParseFile((Resolve-Path `$s), [ref]`$t, [ref]`$e); if (`$e.Count -gt 0) { `$e | ForEach-Object { Write-Error (`$s + ': ' + `$_.Message + ' (Line ' + `$_.Extent.StartLineNumber + ')') }; exit 1 }; Write-Host ('OK: ' + `$s) }"
+          foreach ($shellExe in @('pwsh', 'powershell')) {
+            Write-Host "--- Checking with $shellExe ---"
+            & $shellExe -NoProfile -Command $check
+            if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          }
+
+      - name: Determine version
+        id: ver
+        shell: pwsh
+        run: |
+          $tag = if ($env:GITHUB_REF -like 'refs/tags/*') { $env:GITHUB_REF_NAME } else { "dev-$(git rev-parse --short HEAD)" }
+          $msbuildVer = if ($tag -match '^v(\d+\.\d+\.\d+(?:\.\d+)?)$') { $Matches[1] } else { '0.1.0' }
+          Add-Content -Path $env:GITHUB_OUTPUT -Value "tag=$tag"
+          Add-Content -Path $env:GITHUB_OUTPUT -Value "msbuild_ver=$msbuildVer"
+          Write-Host "tag=$tag msbuild_ver=$msbuildVer"
+
+      - name: Restore & Build Solution (Release)
+        run: |
+          dotnet restore ScenarioOnDrive.sln
+          dotnet build ScenarioOnDrive.sln -c Release --no-restore -p:Version=${{ steps.ver.outputs.msbuild_ver }}
+
+      - name: Run Unit & Integration Tests
+        run: dotnet run --project tests/ScenarioOnDrive.Tests/ScenarioOnDrive.Tests.csproj -c Release --no-build
+
+      - name: Package Release Setup.exe and ZIP
+        id: pkg
+        shell: pwsh
+        run: |
+          $tag = "${{ steps.ver.outputs.tag }}"
+          $distDir = Join-Path $PWD "dist"
+          $pkgRoot = Join-Path $distDir "ScenarioOnDrive"
+          $helperDir = Join-Path $pkgRoot "Helper"
+          New-Item -ItemType Directory -Force -Path $helperDir | Out-Null
+
+          $pluginOut = "src\ScenarioOnDrive.Plugin\bin\Release\net48"
+          $helperOut = "src\ScenarioOnDrive.Helper\bin\Release\net48"
+          $setupExeSrc = "src\ScenarioOnDrive.Setup\bin\Release\net48\ScenarioOnDrive.Setup.exe"
+
+          if (-not (Test-Path $setupExeSrc)) {
+            throw "Setup.exe not found: $setupExeSrc"
+          }
+          $payloadOut = & $setupExeSrc --list-payload 2>&1
+          $payloadCode = $LASTEXITCODE
+          Write-Host "Setup.exe embedded payload:"
+          $payloadOut | ForEach-Object { Write-Host "  $_" }
+          if ($payloadCode -ne 0) {
+            throw "Setup.exe payload verification failed ($payloadCode)"
+          }
+
+          $setupName = "ScenarioOnDrive-$tag-Setup.exe"
+          $setupDest = Join-Path $distDir $setupName
+          Copy-Item -Force $setupExeSrc $setupDest
+          $setupHash = (Get-FileHash -Path $setupDest -Algorithm SHA256).Hash.ToLowerInvariant()
+          "$setupHash  $setupName" | Set-Content -Path "$setupDest.sha256" -Encoding Ascii
+
+          Copy-Item -Force "$pluginOut\ScenarioOnDrive.Plugin.dll" $pkgRoot
+          Copy-Item -Force "$helperOut\ScenarioOnDrive.Helper.exe" $helperDir
+          Copy-Item -Force "$helperOut\ScenarioOnDrive.Core.dll" $helperDir
+          if (Test-Path "$helperOut\ScenarioOnDrive.Helper.exe.config") {
+            Copy-Item -Force "$helperOut\ScenarioOnDrive.Helper.exe.config" $helperDir
+          }
+
+          Copy-Item -Force "scripts\install.ps1" $pkgRoot
+          Copy-Item -Force "scripts\uninstall.ps1" $pkgRoot
+          Copy-Item -Force "README.md" $pkgRoot
+          if (Test-Path "LICENSE") {
+            Copy-Item -Force "LICENSE" $pkgRoot
+          }
+
+          # Safety check: ensure BveEX host DLLs and debug symbols are not bundled.
+          $forbidden = Get-ChildItem -Path $pkgRoot -Recurse -File | Where-Object {
+            $_.Name -like 'BveEx.*' -or $_.Name -like 'AtsEx.*' -or $_.Extension -eq '.pdb'
+          }
+          if ($forbidden) {
+            $forbidden | ForEach-Object { Write-Error "Forbidden file in release package: $($_.FullName)" }
+            exit 1
+          }
+
+          $zipName = "ScenarioOnDrive-$tag.zip"
+          $zipPath = Join-Path $distDir $zipName
+          Compress-Archive -Path "$pkgRoot\*" -DestinationPath $zipPath -Force
+
+          $hash = (Get-FileHash -Path $zipPath -Algorithm SHA256).Hash.ToLowerInvariant()
+          "$hash  $zipName" | Set-Content -Path "$zipPath.sha256" -Encoding Ascii
+
+          Write-Host "Packaged ZIP files:"
+          Get-ChildItem -Path $pkgRoot -Recurse -File | ForEach-Object { Write-Host "  $($_.FullName.Substring($pkgRoot.Length + 1))" }
+          Add-Content -Path $env:GITHUB_OUTPUT -Value "setup_path=dist/$setupName"
+          Add-Content -Path $env:GITHUB_OUTPUT -Value "setup_sha_path=dist/$setupName.sha256"
+          Add-Content -Path $env:GITHUB_OUTPUT -Value "zip_path=dist/$zipName"
+          Add-Content -Path $env:GITHUB_OUTPUT -Value "sha_path=dist/$zipName.sha256"
+          Add-Content -Path $env:GITHUB_OUTPUT -Value "tag=$tag"
+
+      - name: Upload Build Artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: ScenarioOnDrive-${{ steps.pkg.outputs.tag }}
+          path: |
+            ${{ steps.pkg.outputs.setup_path }}
+            ${{ steps.pkg.outputs.setup_sha_path }}
+            ${{ steps.pkg.outputs.zip_path }}
+            ${{ steps.pkg.outputs.sha_path }}
+
+      - name: Create GitHub Release
+        if: startsWith(github.ref, 'refs/tags/v')
+        uses: softprops/action-gh-release@v2
+        with:
+          generate_release_notes: true
+          files: |
+            ${{ steps.pkg.outputs.setup_path }}
+            ${{ steps.pkg.outputs.setup_sha_path }}
+            ${{ steps.pkg.outputs.zip_path }}
+            ${{ steps.pkg.outputs.sha_path }}

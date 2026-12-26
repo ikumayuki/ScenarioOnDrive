@@ -1,0 +1,49 @@
+<Project Sdk="Microsoft.NET.Sdk">
+  <PropertyGroup>
+    <OutputType>WinExe</OutputType>
+    <TargetFramework>net48</TargetFramework>
+    <UseWindowsForms>true</UseWindowsForms>
+    <PlatformTarget>AnyCPU</PlatformTarget>
+    <RootNamespace>ScenarioOnDrive.Setup</RootNamespace>
+    <AssemblyName>ScenarioOnDrive.Setup</AssemblyName>
+    <PluginOutDir>..\ScenarioOnDrive.Plugin\bin\$(Configuration)\net48</PluginOutDir>
+    <HelperOutDir>..\ScenarioOnDrive.Helper\bin\$(Configuration)\net48</HelperOutDir>
+  </PropertyGroup>
+
+  <ItemGroup>
+    <!-- Build order dependency only: never reference or copy Plugin/Helper/BveEX DLLs beside Setup.exe -->
+    <ProjectReference Include="..\ScenarioOnDrive.Plugin\ScenarioOnDrive.Plugin.csproj">
+      <ReferenceOutputAssembly>false</ReferenceOutputAssembly>
+      <Private>false</Private>
+    </ProjectReference>
+    <ProjectReference Include="..\ScenarioOnDrive.Helper\ScenarioOnDrive.Helper.csproj">
+      <ReferenceOutputAssembly>false</ReferenceOutputAssembly>
+      <Private>false</Private>
+    </ProjectReference>
+  </ItemGroup>
+
+  <Target Name="EmbedScenarioOnDriveBinaries" AfterTargets="ResolveProjectReferences" BeforeTargets="PrepareResources">
+    <Error Condition="!Exists('$(PluginOutDir)\ScenarioOnDrive.Plugin.dll')"
+           Text="ScenarioOnDrive.Plugin.dll not found at $(PluginOutDir)\ScenarioOnDrive.Plugin.dll" />
+    <Error Condition="!Exists('$(HelperOutDir)\ScenarioOnDrive.Helper.exe')"
+           Text="ScenarioOnDrive.Helper.exe not found at $(HelperOutDir)\ScenarioOnDrive.Helper.exe" />
+    <Error Condition="!Exists('$(HelperOutDir)\ScenarioOnDrive.Core.dll')"
+           Text="ScenarioOnDrive.Core.dll not found at $(HelperOutDir)\ScenarioOnDrive.Core.dll" />
+
+    <ItemGroup>
+      <EmbeddedResource Include="$(PluginOutDir)\ScenarioOnDrive.Plugin.dll">
+        <LogicalName>Payload.ScenarioOnDrive.Plugin.dll</LogicalName>
+      </EmbeddedResource>
+      <EmbeddedResource Include="$(HelperOutDir)\ScenarioOnDrive.Helper.exe">
+        <LogicalName>Payload.Helper.ScenarioOnDrive.Helper.exe</LogicalName>
+      </EmbeddedResource>
+      <EmbeddedResource Include="$(HelperOutDir)\ScenarioOnDrive.Core.dll">
+        <LogicalName>Payload.Helper.ScenarioOnDrive.Core.dll</LogicalName>
+      </EmbeddedResource>
+      <EmbeddedResource Include="$(HelperOutDir)\ScenarioOnDrive.Helper.exe.config"
+                        Condition="Exists('$(HelperOutDir)\ScenarioOnDrive.Helper.exe.config')">
+        <LogicalName>Payload.Helper.ScenarioOnDrive.Helper.exe.config</LogicalName>
+      </EmbeddedResource>
+    </ItemGroup>
+  </Target>
+</Project>
