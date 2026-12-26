@@ -37,9 +37,20 @@ namespace ScenarioOnDrive.Helper
         private GoogleDriveApiClient _driveClient;
         private CancellationTokenSource _activeCts;
         private CancellationTokenSource _previewCts;
+        private CancellationTokenSource _gridThumbCts;
         private readonly Dictionary<string, Image> _thumbnailCache = new Dictionary<string, Image>(StringComparer.OrdinalIgnoreCase);
         private readonly LinkedList<string> _thumbnailLru = new LinkedList<string>();
         private const int MaxCachedThumbnails = 24;
+        private readonly Dictionary<string, Image> _gridThumbnailCache = new Dictionary<string, Image>(StringComparer.OrdinalIgnoreCase);
+        private readonly LinkedList<string> _gridThumbnailLru = new LinkedList<string>();
+        private readonly HashSet<string> _gridThumbnailFailed = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+        private readonly HashSet<string> _gridThumbnailLoading = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+        private const int MaxGridThumbnails = 600;
+        private const int TileThumbWidth = 112;
+        private const int TileThumbHeight = 70;
+        private bool _isThumbnailView;
+        private Font _tileTitleFont;
+        private Font _tileSubFont;
         private bool _headerCacheDirty;
         private bool _resultWritten;
 
@@ -55,6 +66,7 @@ namespace ScenarioOnDrive.Helper
         private Button _refreshIndexBtn;
         private Button _verifyHeadersBtn;
         private CheckBox _fullScanCheck;
+        private CheckBox _thumbnailViewCheck;
         private ComboBox _displayModeCombo;
         private Button _playBtn;
         private Button _syncVehicleBtn;
@@ -161,14 +173,14 @@ namespace ScenarioOnDrive.Helper
                 WrapContents = false
             };
 
-            topBar.Controls.Add(new Label { Text = "検索:", AutoSize = true, Padding = new Padding(0, 5, 4, 0) });
-            _searchBox = new TextBox { Width = 195 };
+            topBar.Controls.Add(new Label { Text = "検索:", AutoSize = true, Padding = new Padding(0, 5, 2, 0) });
+            _searchBox = new TextBox { Width = 155 };
             _searchBox.TextChanged += (s, e) => PopulateScenarioList();
             topBar.Controls.Add(_searchBox);
 
-            topBar.Controls.Add(new Label { Text = "表示:", AutoSize = true, Padding = new Padding(8, 5, 2, 0) });
-            _displayModeCombo = new ComboBox { DropDownStyle = ComboBoxStyle.DropDownList, Width = 170 };
-            _displayModeCombo.Items.Add("ルート直下のみ (BVE標準)");
+            topBar.Controls.Add(new Label { Text = "表示:", AutoSize = true, Padding = new Padding(6, 5, 2, 0) });
+            _displayModeCombo = new ComboBox { DropDownStyle = ComboBoxStyle.DropDownList, Width = 158 };
+            _displayModeCombo.Items.Add("ルート直下 (BVE標準)");
             _displayModeCombo.Items.Add("検証済みシナリオのみ");
             _displayModeCombo.Items.Add("候補 (サブフォルダ含む)");
             _displayModeCombo.Items.Add("全 .txt 表示");
@@ -180,18 +192,33 @@ namespace ScenarioOnDrive.Helper
             };
             topBar.Controls.Add(_displayModeCombo);
 
-            _verifyHeadersBtn = new Button { Text = "ヘッダー検証", Width = 104, Height = 26 };
+            _thumbnailViewCheck = new CheckBox
+            {
+                Text = "サムネ表示",
+                Appearance = Appearance.Button,
+                TextAlign = ContentAlignment.MiddleCenter,
+                Width = 84,
+                Height = 26,
+                Margin = new Padding(6, 1, 2, 0)
+            };
+            _thumbnailViewCheck.CheckedChanged += (s, e) => ToggleThumbnailView(_thumbnailViewCheck.Checked);
+            topBar.Controls.Add(_thumbnailViewCheck);
+
+            _verifyHeadersBtn = new Button { Text = "ヘッダー検証", Width = 96, Height = 26 };
             _verifyHeadersBtn.Click += async (s, e) => await VerifyScenarioHeadersAsync();
             topBar.Controls.Add(_verifyHeadersBtn);
 
-            _fullScanCheck = new CheckBox { Text = "全体再スキャン", AutoSize = true, Padding = new Padding(6, 3, 4, 0) };
+            _fullScanCheck = new CheckBox { Text = "全体再スキャン", AutoSize = true, Padding = new Padding(4, 3, 2, 0) };
             topBar.Controls.Add(_fullScanCheck);
 
-            _refreshIndexBtn = new Button { Text = "インデックス更新", Width = 122, Height = 26 };
+            _refreshIndexBtn = new Button { Text = "インデックス更新", Width = 118, Height = 26 };
             _refreshIndexBtn.Click += async (s, e) => await RefreshIndexAsync();
             topBar.Controls.Add(_refreshIndexBtn);
 
-            _scenarioListView = new ListView
+            _tileTitleFont = new Font(Font.FontFamily, 9f, FontStyle.Bold);
+            _tileSubFont = new Font(Font.FontFamily, 8.25f, FontStyle.Regular);
+
+            _scenarioListView = new DoubleBufferedListView
             {
                 Dock = DockStyle.Fill,
                 View = View.Details,
@@ -199,7 +226,8 @@ namespace ScenarioOnDrive.Helper
                 GridLines = true,
                 MultiSelect = false,
                 ShowGroups = true,
-                HideSelection = false
+                HideSelection = false,
+                TileSize = new Size(336, 82)
             };
             _scenarioListView.Columns.Add("タイトル", 260);
             _scenarioListView.Columns.Add("路線名", 160);
@@ -207,6 +235,8 @@ namespace ScenarioOnDrive.Helper
             _scenarioListView.Columns.Add("作者", 120);
             _scenarioListView.Columns.Add("更新", 68);
             _scenarioListView.Columns.Add("ファイル", 230);
+            _scenarioListView.DrawColumnHeader += (s, e) => e.DrawDefault = true;
+            _scenarioListView.DrawItem += OnScenarioListViewDrawItem;
             _scenarioListView.SelectedIndexChanged += async (s, e) => await UpdateSelectedScenarioDetailAsync();
             _scenarioListView.DoubleClick += async (s, e) => await LaunchSelectedScenarioAsync(false, false);
 
@@ -481,6 +511,9 @@ namespace ScenarioOnDrive.Helper
             _previewCts?.Cancel();
             _previewCts?.Dispose();
             _previewCts = null;
+            _gridThumbCts?.Cancel();
+            _gridThumbCts?.Dispose();
+            _gridThumbCts = null;
 
             if (_previewImageBox != null)
             {
@@ -492,6 +525,20 @@ namespace ScenarioOnDrive.Helper
             }
             _thumbnailCache.Clear();
             _thumbnailLru.Clear();
+
+            foreach (Image img in _gridThumbnailCache.Values)
+            {
+                img.Dispose();
+            }
+            _gridThumbnailCache.Clear();
+            _gridThumbnailLru.Clear();
+            _gridThumbnailFailed.Clear();
+            _gridThumbnailLoading.Clear();
+
+            _tileTitleFont?.Dispose();
+            _tileTitleFont = null;
+            _tileSubFont?.Dispose();
+            _tileSubFont = null;
 
             if (_headerCacheDirty)
             {
@@ -1319,6 +1366,11 @@ namespace ScenarioOnDrive.Helper
             {
                 RenderDetailPanel(null, null, string.Empty);
             }
+
+            if (_isThumbnailView)
+            {
+                StartGridThumbnailLoading();
+            }
         }
 
         private static bool MatchesSearchFilter(DriveIndexEntry entry, ScenarioHeaderCacheEntry header, string filter)
@@ -1450,6 +1502,18 @@ namespace ScenarioOnDrive.Helper
                 if (decoded == null) return;
 
                 StoreCachedThumbnail(cacheKey, decoded);
+                if (!_gridThumbnailCache.ContainsKey(cacheKey))
+                {
+                    Image tile = RenderTileThumbnailFromImage(decoded);
+                    if (tile != null)
+                    {
+                        StoreCachedGridThumbnail(cacheKey, tile);
+                        if (_isThumbnailView && _scenarioListView.IsHandleCreated)
+                        {
+                            _scenarioListView.Invalidate();
+                        }
+                    }
+                }
                 if (!ct.IsCancellationRequested && !IsDisposed &&
                     _scenarioListView.SelectedItems.Count > 0 &&
                     ReferenceEquals(_scenarioListView.SelectedItems[0].Tag, entry))
@@ -1647,6 +1711,7 @@ namespace ScenarioOnDrive.Helper
         {
             if (busy)
             {
+                _gridThumbCts?.Cancel();
                 _activeCts?.Dispose();
                 _activeCts = new CancellationTokenSource();
             }
@@ -1663,6 +1728,383 @@ namespace ScenarioOnDrive.Helper
                 _progressBar.Value = 0;
             }
             _statusLabel.Text = status ?? string.Empty;
+        }
+
+        private void ToggleThumbnailView(bool enabled)
+        {
+            _isThumbnailView = enabled;
+            if (!enabled)
+            {
+                _gridThumbCts?.Cancel();
+            }
+
+            _scenarioListView.BeginUpdate();
+            try
+            {
+                if (enabled)
+                {
+                    _scenarioListView.OwnerDraw = true;
+                    _scenarioListView.GridLines = false;
+                    _scenarioListView.TileSize = new Size(336, 82);
+                    _scenarioListView.View = View.Tile;
+                }
+                else
+                {
+                    _scenarioListView.OwnerDraw = false;
+                    _scenarioListView.View = View.Details;
+                    _scenarioListView.GridLines = true;
+                }
+            }
+            finally
+            {
+                _scenarioListView.EndUpdate();
+            }
+
+            if (_scenarioListView.IsHandleCreated)
+            {
+                _scenarioListView.Invalidate();
+            }
+
+            if (enabled)
+            {
+                StartGridThumbnailLoading();
+            }
+        }
+
+        private void OnScenarioListViewDrawItem(object sender, DrawListViewItemEventArgs e)
+        {
+            if (!_isThumbnailView || e.Bounds.Width <= 0 || e.Bounds.Height <= 0)
+            {
+                e.DrawDefault = true;
+                return;
+            }
+
+            Graphics g = e.Graphics;
+            Rectangle bounds = e.Bounds;
+            bool selected = e.Item.Selected;
+
+            using (var bgBrush = new SolidBrush(selected ? SystemColors.Highlight : Color.White))
+            {
+                g.FillRectangle(bgBrush, bounds);
+            }
+
+            var imgRect = new Rectangle(bounds.X + 6, bounds.Y + 6, TileThumbWidth, TileThumbHeight);
+            g.FillRectangle(Brushes.White, imgRect);
+
+            Image thumb = null;
+            string cacheKey = null;
+            DriveIndexEntry entry = e.Item.Tag as DriveIndexEntry;
+            DriveIndexEntry imgEntry;
+            if (entry != null && TryResolveThumbnailEntry(entry, out imgEntry))
+            {
+                cacheKey = imgEntry.EffectiveFileId + ":" + imgEntry.Md5Checksum;
+                thumb = GetCachedGridThumbnail(cacheKey);
+            }
+
+            if (thumb != null)
+            {
+                g.DrawImage(thumb, imgRect);
+            }
+            else
+            {
+                using (var phBrush = new SolidBrush(Color.FromArgb(240, 242, 245)))
+                {
+                    g.FillRectangle(phBrush, imgRect);
+                }
+                string placeholder = (cacheKey != null && _gridThumbnailLoading.Contains(cacheKey)) ? "読込中..." : "No Image";
+                TextRenderer.DrawText(
+                    g,
+                    placeholder,
+                    _tileSubFont ?? Font,
+                    imgRect,
+                    Color.FromArgb(145, 150, 160),
+                    TextFormatFlags.HorizontalCenter | TextFormatFlags.VerticalCenter | TextFormatFlags.NoPrefix);
+            }
+
+            using (var borderPen = new Pen(selected ? Color.FromArgb(220, 232, 250) : Color.FromArgb(215, 219, 224)))
+            {
+                g.DrawRectangle(borderPen, imgRect.X, imgRect.Y, imgRect.Width - 1, imgRect.Height - 1);
+            }
+
+            int textX = bounds.X + TileThumbWidth + 14;
+            int textW = Math.Max(40, bounds.Width - TileThumbWidth - 20);
+            Color titleColor = selected ? Color.White : Color.FromArgb(20, 20, 20);
+            Color subColor = selected ? Color.FromArgb(228, 238, 255) : Color.FromArgb(95, 95, 95);
+            TextFormatFlags flags = TextFormatFlags.EndEllipsis | TextFormatFlags.NoPrefix | TextFormatFlags.SingleLine | TextFormatFlags.VerticalCenter;
+
+            Font titleFont = _tileTitleFont ?? Font;
+            Font subFont = _tileSubFont ?? Font;
+
+            TextRenderer.DrawText(g, e.Item.Text, titleFont, new Rectangle(textX, bounds.Y + 6, textW, 18), titleColor, flags);
+            if (e.Item.SubItems.Count > 1 && !string.IsNullOrEmpty(e.Item.SubItems[1].Text))
+            {
+                TextRenderer.DrawText(g, e.Item.SubItems[1].Text, subFont, new Rectangle(textX, bounds.Y + 25, textW, 16), subColor, flags);
+            }
+            if (e.Item.SubItems.Count > 2 && !string.IsNullOrEmpty(e.Item.SubItems[2].Text))
+            {
+                TextRenderer.DrawText(g, e.Item.SubItems[2].Text, subFont, new Rectangle(textX, bounds.Y + 42, textW, 16), subColor, flags);
+            }
+            if (e.Item.SubItems.Count > 3 && !string.IsNullOrEmpty(e.Item.SubItems[3].Text))
+            {
+                TextRenderer.DrawText(g, e.Item.SubItems[3].Text, subFont, new Rectangle(textX, bounds.Y + 59, textW, 16), subColor, flags);
+            }
+        }
+
+        private async void StartGridThumbnailLoading()
+        {
+            if (!_isThumbnailView || _driveClient == null || IsDisposed || _activeCts != null && !_refreshIndexBtn.Enabled)
+            {
+                return;
+            }
+
+            _gridThumbCts?.Cancel();
+            _gridThumbCts?.Dispose();
+            var localCts = new CancellationTokenSource();
+            _gridThumbCts = localCts;
+            CancellationToken ct = localCts.Token;
+
+            var uniqueEntries = new Dictionary<string, DriveIndexEntry>(StringComparer.OrdinalIgnoreCase);
+            for (int i = 0; i < _scenarioListView.Items.Count; i++)
+            {
+                DriveIndexEntry entry = _scenarioListView.Items[i].Tag as DriveIndexEntry;
+                if (entry == null) continue;
+                DriveIndexEntry imgEntry;
+                if (!TryResolveThumbnailEntry(entry, out imgEntry)) continue;
+                string key = imgEntry.EffectiveFileId + ":" + imgEntry.Md5Checksum;
+                if (_gridThumbnailCache.ContainsKey(key) || _gridThumbnailFailed.Contains(key)) continue;
+                if (!uniqueEntries.ContainsKey(key))
+                {
+                    uniqueEntries[key] = imgEntry;
+                    _gridThumbnailLoading.Add(key);
+                }
+            }
+
+            if (uniqueEntries.Count == 0)
+            {
+                return;
+            }
+
+            if (_scenarioListView.IsHandleCreated)
+            {
+                _scenarioListView.Invalidate();
+            }
+
+            var workList = uniqueEntries.ToList();
+            int total = workList.Count;
+            int completed = 0;
+
+            using (var gate = new SemaphoreSlim(6, 6))
+            {
+                var tasks = new List<Task>(total);
+                try
+                {
+                    for (int i = 0; i < total; i++)
+                    {
+                        KeyValuePair<string, DriveIndexEntry> kv = workList[i];
+                        await gate.WaitAsync(ct);
+                        tasks.Add(Task.Run(async () =>
+                        {
+                            Image tile = null;
+                            try
+                            {
+                                byte[] bytes = await _driveClient.ReadBytesAsync(kv.Value, ct).ConfigureAwait(false);
+                                tile = RenderTileThumbnailFromBytes(bytes);
+                            }
+                            catch (OperationCanceledException)
+                            {
+                                return;
+                            }
+                            catch (Exception ex)
+                            {
+                                _logger.Warn($"Grid thumbnail failed for '{kv.Value.VirtualPath}': {ex.Message}");
+                            }
+                            finally
+                            {
+                                gate.Release();
+                            }
+
+                            int cur = Interlocked.Increment(ref completed);
+                            try
+                            {
+                                if (IsDisposed || !IsHandleCreated || ct.IsCancellationRequested)
+                                {
+                                    tile?.Dispose();
+                                    return;
+                                }
+                                BeginInvoke(new Action(() =>
+                                {
+                                    if (ReferenceEquals(_gridThumbCts, localCts))
+                                    {
+                                        _gridThumbnailLoading.Remove(kv.Key);
+                                    }
+                                    if (ct.IsCancellationRequested || IsDisposed || !_isThumbnailView)
+                                    {
+                                        tile?.Dispose();
+                                        return;
+                                    }
+
+                                    if (tile != null)
+                                    {
+                                        StoreCachedGridThumbnail(kv.Key, tile);
+                                    }
+                                    else
+                                    {
+                                        _gridThumbnailFailed.Add(kv.Key);
+                                    }
+
+                                    if (_scenarioListView.IsHandleCreated)
+                                    {
+                                        _scenarioListView.Invalidate();
+                                    }
+                                    if (_refreshIndexBtn.Enabled)
+                                    {
+                                        _statusLabel.Text = cur < total
+                                            ? $"サムネイル読込中: {cur:N0}/{total:N0}"
+                                            : $"サムネイル読込完了 ({total:N0} 件)";
+                                    }
+                                }));
+                            }
+                            catch
+                            {
+                                tile?.Dispose();
+                            }
+                        }));
+                    }
+                }
+                catch (OperationCanceledException)
+                {
+                    // Drain in-flight thumbnail workers before disposing SemaphoreSlim.
+                }
+                finally
+                {
+                    await Task.WhenAll(tasks);
+                    if (!IsDisposed && ReferenceEquals(_gridThumbCts, localCts))
+                    {
+                        foreach (var kv in workList)
+                        {
+                            _gridThumbnailLoading.Remove(kv.Key);
+                        }
+                    }
+                }
+            }
+        }
+
+        private bool TryResolveThumbnailEntry(DriveIndexEntry scenarioEntry, out DriveIndexEntry imgEntry)
+        {
+            imgEntry = null;
+            ScenarioHeaderCacheEntry header;
+            if (!_headerStore.TryGetValid(scenarioEntry, out header) || !header.IsScenario || string.IsNullOrWhiteSpace(header.ImagePath))
+            {
+                return false;
+            }
+            string resolvedImgPath;
+            if (!ScenarioOnDrive.Core.Paths.BvePathNormalizer.TryResolveRelative(scenarioEntry.VirtualPath, header.ImagePath, out resolvedImgPath))
+            {
+                return false;
+            }
+            if (!_index.TryGetByPath(resolvedImgPath, out imgEntry) || imgEntry.IsFolder || imgEntry.Size <= 0 || imgEntry.Size > 5L * 1024 * 1024)
+            {
+                imgEntry = null;
+                return false;
+            }
+            return true;
+        }
+
+        private Image GetCachedGridThumbnail(string key)
+        {
+            Image img;
+            if (!_gridThumbnailCache.TryGetValue(key, out img))
+            {
+                return null;
+            }
+            _gridThumbnailLru.Remove(key);
+            _gridThumbnailLru.AddLast(key);
+            return img;
+        }
+
+        private void StoreCachedGridThumbnail(string key, Image img)
+        {
+            Image existing;
+            if (_gridThumbnailCache.TryGetValue(key, out existing))
+            {
+                _gridThumbnailLru.Remove(key);
+                _gridThumbnailLru.AddLast(key);
+                img.Dispose();
+                return;
+            }
+
+            _gridThumbnailCache[key] = img;
+            _gridThumbnailLru.AddLast(key);
+
+            while (_gridThumbnailLru.Count > MaxGridThumbnails)
+            {
+                string oldestKey = _gridThumbnailLru.First.Value;
+                _gridThumbnailLru.RemoveFirst();
+                Image oldImg;
+                if (_gridThumbnailCache.TryGetValue(oldestKey, out oldImg))
+                {
+                    oldImg.Dispose();
+                    _gridThumbnailCache.Remove(oldestKey);
+                }
+            }
+        }
+
+        private static Image RenderTileThumbnailFromBytes(byte[] bytes)
+        {
+            if (bytes == null || bytes.Length == 0)
+            {
+                return null;
+            }
+            try
+            {
+                using (var ms = new MemoryStream(bytes, writable: false))
+                using (Image raw = Image.FromStream(ms))
+                {
+                    return RenderTileThumbnailFromImage(raw);
+                }
+            }
+            catch
+            {
+                return null;
+            }
+        }
+
+        private static Image RenderTileThumbnailFromImage(Image raw)
+        {
+            if (raw == null || raw.Width <= 0 || raw.Height <= 0)
+            {
+                return null;
+            }
+            try
+            {
+                var canvas = new Bitmap(TileThumbWidth, TileThumbHeight);
+                using (Graphics g = Graphics.FromImage(canvas))
+                {
+                    g.Clear(Color.White);
+                    g.InterpolationMode = System.Drawing.Drawing2D.InterpolationMode.HighQualityBicubic;
+                    g.SmoothingMode = System.Drawing.Drawing2D.SmoothingMode.HighQuality;
+
+                    double scale = Math.Min((double)TileThumbWidth / raw.Width, (double)TileThumbHeight / raw.Height);
+                    int drawW = Math.Max(1, (int)Math.Round(raw.Width * scale));
+                    int drawH = Math.Max(1, (int)Math.Round(raw.Height * scale));
+                    int drawX = (TileThumbWidth - drawW) / 2;
+                    int drawY = (TileThumbHeight - drawH) / 2;
+                    g.DrawImage(raw, drawX, drawY, drawW, drawH);
+                }
+                return canvas;
+            }
+            catch
+            {
+                return null;
+            }
+        }
+
+        private sealed class DoubleBufferedListView : ListView
+        {
+            public DoubleBufferedListView()
+            {
+                DoubleBuffered = true;
+            }
         }
 
         private void WriteResult(HelperResultMessage result)
