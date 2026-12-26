@@ -2,6 +2,7 @@ using System;
 using System.Collections.Generic;
 using System.Linq;
 using System.Runtime.Serialization;
+using System.Text;
 using ScenarioOnDrive.Core.Paths;
 
 namespace ScenarioOnDrive.Core.Index
@@ -99,6 +100,7 @@ namespace ScenarioOnDrive.Core.Index
     {
         private readonly DriveIndexData _data;
         private Dictionary<string, DriveIndexEntry> _byPath;
+        private Dictionary<string, DriveIndexEntry> _byPathNfc;
         private Dictionary<string, DriveIndexEntry> _byId;
         private Dictionary<string, List<DriveIndexEntry>> _childrenByFolder;
         private Dictionary<string, List<string>> _subfoldersByFolder;
@@ -129,6 +131,7 @@ namespace ScenarioOnDrive.Core.Index
             int count = _data.Entries.Count;
             int folderCap = Math.Max(16, count / 16);
             _byPath = new Dictionary<string, DriveIndexEntry>(count, StringComparer.OrdinalIgnoreCase);
+            _byPathNfc = new Dictionary<string, DriveIndexEntry>(StringComparer.OrdinalIgnoreCase);
             _byId = new Dictionary<string, DriveIndexEntry>(count, StringComparer.OrdinalIgnoreCase);
             _childrenByFolder = new Dictionary<string, List<DriveIndexEntry>>(folderCap, StringComparer.OrdinalIgnoreCase);
             _subfoldersByFolder = new Dictionary<string, List<string>>(folderCap, StringComparer.OrdinalIgnoreCase);
@@ -151,6 +154,7 @@ namespace ScenarioOnDrive.Core.Index
                 }
                 entry.VirtualPath = normalized;
 
+                DriveIndexEntry winner = entry;
                 DriveIndexEntry existing;
                 if (_byPath.TryGetValue(normalized, out existing))
                 {
@@ -172,11 +176,24 @@ namespace ScenarioOnDrive.Core.Index
                             SelectedFileId = existing.FileId,
                             ShadowedFileId = entry.FileId
                         });
+                        winner = existing;
                     }
                 }
                 else
                 {
                     _byPath[normalized] = entry;
+                }
+
+                // Keep a lightweight NFC fallback map only for entries whose Drive path uses NFD (e.g. macOS uploads).
+                if (!normalized.IsNormalized(NormalizationForm.FormC))
+                {
+                    string nfc = normalized.Normalize(NormalizationForm.FormC);
+                    DriveIndexEntry existingNfc;
+                    if (!_byPathNfc.TryGetValue(nfc, out existingNfc) ||
+                        CompareModifiedTime(winner.ModifiedTimeUtc, existingNfc.ModifiedTimeUtc) >= 0)
+                    {
+                        _byPathNfc[nfc] = winner;
+                    }
                 }
             }
 
@@ -227,7 +244,23 @@ namespace ScenarioOnDrive.Core.Index
             {
                 return false;
             }
-            return _byPath.TryGetValue(normalized, out entry);
+            if (_byPath.TryGetValue(normalized, out entry))
+            {
+                return true;
+            }
+
+            string nfc = normalized.IsNormalized(NormalizationForm.FormC)
+                ? normalized
+                : normalized.Normalize(NormalizationForm.FormC);
+            if (!string.Equals(nfc, normalized, StringComparison.Ordinal) && _byPath.TryGetValue(nfc, out entry))
+            {
+                return true;
+            }
+            if (_byPathNfc.Count > 0 && _byPathNfc.TryGetValue(nfc, out entry))
+            {
+                return true;
+            }
+            return false;
         }
 
         public bool TryGetById(string fileId, out DriveIndexEntry entry)

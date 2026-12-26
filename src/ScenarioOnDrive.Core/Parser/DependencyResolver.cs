@@ -67,7 +67,7 @@ namespace ScenarioOnDrive.Core.Parser
     {
         private static readonly HashSet<string> DedicatedPluginFolderNames = new HashSet<string>(StringComparer.OrdinalIgnoreCase)
         {
-            "ats", "ats32", "ats64", "plugin", "plugins", "bveexplugins", "atsexplugins",
+            "ats", "ats32", "ats64", "c-ats", "plugin", "plugins", "bveexplugins", "atsexplugins",
             "mapplugins", "vehicleplugins", "detailmanager", "modules"
         };
 
@@ -97,12 +97,14 @@ namespace ScenarioOnDrive.Core.Parser
             public IProgress<DependencyResolveProgress> Progress;
             public DependencyResolverOptions Options;
             public int MaxConcurrency;
+            public HashSet<string> VehicleFolders = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
         }
 
         private sealed class ModelParseOutcome
         {
             public DriveIndexEntry Entry;
             public bool IsBinary;
+            public bool IsCompressed;
             public bool Failed;
             public string ErrorMessage;
             public List<string> Textures = new List<string>();
@@ -185,6 +187,12 @@ namespace ScenarioOnDrive.Core.Parser
                 if (TryResolveEntry(scenarioEntry.VirtualPath, vehRel, "Scenario.Vehicle", result, out vehEntry))
                 {
                     vehicleEntries.Add(vehEntry);
+                    string vehDir = BvePathNormalizer.GetDirectoryName(vehEntry.VirtualPath);
+                    if (!string.IsNullOrEmpty(vehDir))
+                    {
+                        vehicleFolders.Add(vehDir);
+                        state.VehicleFolders.Add(vehDir);
+                    }
                 }
             }
 
@@ -207,11 +215,6 @@ namespace ScenarioOnDrive.Core.Parser
             // Vehicles
             foreach (DriveIndexEntry vehEntry in vehicleEntries)
             {
-                string vehDir = BvePathNormalizer.GetDirectoryName(vehEntry.VirtualPath);
-                if (!string.IsNullOrEmpty(vehDir))
-                {
-                    vehicleFolders.Add(vehDir);
-                }
                 await ProcessVehicleAsync(vehEntry, options, result, state, addFile, parsedFiles, syncedPluginFolders, cancellationToken).ConfigureAwait(false);
             }
 
@@ -805,21 +808,26 @@ namespace ScenarioOnDrive.Core.Parser
             string parentName = BvePathNormalizer.GetFileName(parentDir);
 
             // Check detailmodules*.txt beside the DLL so chained child DLLs are also traced.
+            bool hasDetailModules = false;
             string[] detailFiles = { "detailmodules.txt", "detailmodulesx64.txt" };
             foreach (string detailName in detailFiles)
             {
                 string detailPath = BvePathNormalizer.Combine(parentDir, detailName);
                 DriveIndexEntry detailEntry;
-                if (_index.TryGetByPath(detailPath, out detailEntry) && !detailEntry.IsFolder && parsedFiles.Add(detailEntry.VirtualPath))
+                if (_index.TryGetByPath(detailPath, out detailEntry) && !detailEntry.IsFolder)
                 {
-                    addFile(detailEntry);
-                    byte[] bytes = await ReadAndCacheAsync(detailEntry, result, state, cancellationToken).ConfigureAwait(false);
-                    foreach (string childRel in BveReferenceParser.ParseDetailModules(BveEncodingDetector.Decode(bytes).Text))
+                    hasDetailModules = true;
+                    if (parsedFiles.Add(detailEntry.VirtualPath))
                     {
-                        DriveIndexEntry childEntry;
-                        if (TryResolveEntry(detailEntry.VirtualPath, childRel, "DetailModules", result, out childEntry))
+                        addFile(detailEntry);
+                        byte[] bytes = await ReadAndCacheAsync(detailEntry, result, state, cancellationToken).ConfigureAwait(false);
+                        foreach (string childRel in BveReferenceParser.ParseDetailModules(BveEncodingDetector.Decode(bytes).Text))
                         {
-                            await ProcessPluginDllAsync(childEntry, options, result, state, addFile, parsedFiles, syncedPluginFolders, cancellationToken).ConfigureAwait(false);
+                            DriveIndexEntry childEntry;
+                            if (TryResolveEntry(detailEntry.VirtualPath, childRel, "DetailModules", result, out childEntry))
+                            {
+                                await ProcessPluginDllAsync(childEntry, options, result, state, addFile, parsedFiles, syncedPluginFolders, cancellationToken).ConfigureAwait(false);
+                            }
                         }
                     }
                 }
@@ -832,7 +840,8 @@ namespace ScenarioOnDrive.Core.Parser
                 return;
             }
 
-            if (DedicatedPluginFolderNames.Contains(parentName))
+            string dllFileName = BvePathNormalizer.GetFileName(dllEntry.VirtualPath);
+            if (IsDedicatedPluginFolder(parentDir, parentName, dllFileName, hasDetailModules, result.RouteFolderPath, state.VehicleFolders))
             {
                 IList<DriveIndexEntry> subtree = _index.GetFilesUnderFolder(parentDir, recursive: true);
                 long subtreeBytes = subtree.Sum(f => Math.Max(0L, f.Size));
@@ -860,6 +869,42 @@ namespace ScenarioOnDrive.Core.Parser
                     addFile(sibling);
                 }
             }
+        }
+
+        private static bool IsDedicatedPluginFolder(
+            string parentDir,
+            string parentName,
+            string dllFileName,
+            bool hasDetailModules,
+            string routeFolderPath,
+            HashSet<string> vehicleFolders)
+        {
+            if (string.IsNullOrEmpty(parentDir))
+            {
+                return false;
+            }
+            if ((vehicleFolders != null && vehicleFolders.Contains(parentDir)) ||
+                (!string.IsNullOrEmpty(routeFolderPath) && string.Equals(parentDir, routeFolderPath, StringComparison.OrdinalIgnoreCase)))
+            {
+                return false;
+            }
+            if (DedicatedPluginFolderNames.Contains(parentName) || hasDetailModules)
+            {
+                return true;
+            }
+            if (!string.IsNullOrEmpty(dllFileName) && dllFileName.StartsWith("detailmanager", StringComparison.OrdinalIgnoreCase))
+            {
+                return true;
+            }
+            string[] segments = parentDir.Split('\\');
+            for (int i = 0; i < segments.Length; i++)
+            {
+                if (DedicatedPluginFolderNames.Contains(segments[i]))
+                {
+                    return true;
+                }
+            }
+            return false;
         }
 
         private async Task ProcessRichLoadConventionAsync(
@@ -1082,6 +1127,7 @@ namespace ScenarioOnDrive.Core.Parser
                                 {
                                     ParsedXModelResult xRes = BveReferenceParser.ParseXModel(bytes);
                                     outcome.IsBinary = xRes.IsBinary;
+                                    outcome.IsCompressed = xRes.IsCompressed;
                                     outcome.Textures.AddRange(xRes.TexturePaths);
                                 }
                                 else
@@ -1158,7 +1204,11 @@ namespace ScenarioOnDrive.Core.Parser
                     {
                         TryAddRelative(modelEntry.VirtualPath, tex, kind, addFile, result);
                     }
-                    if (outcome.IsBinary && outcome.Textures.Count == 0)
+                    if (outcome.IsCompressed)
+                    {
+                        result.Warnings.Add($"Compressed .x model (bzip/tzip) cannot be scanned for textures (consider whole route sync if textures are missing): {modelEntry.VirtualPath}");
+                    }
+                    else if (outcome.IsBinary && outcome.Textures.Count == 0)
                     {
                         result.Warnings.Add($"Binary .x model had no extractable texture names (consider whole route sync if textures are missing): {modelEntry.VirtualPath}");
                     }

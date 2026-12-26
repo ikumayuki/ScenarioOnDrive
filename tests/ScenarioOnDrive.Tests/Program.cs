@@ -40,6 +40,7 @@ namespace ScenarioOnDrive.Tests
                 AsyncTest("DependencyResolver_CircularIncludeTerminates", TestCircularInclude),
                 AsyncTest("DependencyResolver_ParallelModelsProgressAndBudget", TestDependencyResolverParallelAndBudget),
                 AsyncTest("DependencyResolver_MotorNoiseApostrophesAndSharedMapVars", TestMotorNoiseApostrophesAndSharedMapVars),
+                AsyncTest("ParserAndResolver_ModelEncodingNfcAndPluginSubfolder", TestModelEncodingNfcAndPluginSubfolder),
                 SyncTest("DllInspector_TrustNewAndModified", TestDllInspector),
                 SyncTest("SessionCacheManager_IsolationPendingDeleteAndLru", TestSessionCacheManager),
                 SyncTest("DriveUrlParser_ExtractsIds", TestDriveUrlParser),
@@ -682,6 +683,126 @@ namespace ScenarioOnDrive.Tests
             AssertContainsPath(paths, @"Scenarios\nanakuro\KTKH\T-spaced.txt", "Spaced Train['k]1'].Load resolved");
             AssertContainsPath(paths, @"Scenarios\nanakuro\KTKH\sub\concat_map.txt", "include string concat with trailing backslash resolved");
             AssertEqual(0, res.UnresolvedReferences.Count, "No unresolved references: " + string.Join("; ", res.UnresolvedReferences.Select(u => u.RawReference + ":" + u.Reason)));
+        }
+
+        private static async Task TestModelEncodingNfcAndPluginSubfolder()
+        {
+            Encoding sjis = Encoding.GetEncoding(932);
+
+            // 1. Shift-JIS text .x
+            byte[] sjisTextX = sjis.GetBytes("xof 0303txt 0032\nMaterial { TextureFilename { \"外観.png\"; } }");
+            ParsedXModelResult textXRes = BveReferenceParser.ParseXModel(sjisTextX);
+            AssertTrue(!textXRes.IsBinary && !textXRes.IsCompressed, "Shift-JIS text .x detected as text");
+            AssertContainsPath(textXRes.TexturePaths, "外観.png", "Shift-JIS text .x Japanese texture extracted");
+
+            // 2. Binary .x with DirectX TOKEN_STRING (Shift-JIS + space + apostrophe + parens) + raw fallback
+            byte[] jpTexBytes = sjis.GetBytes("京急 ビルM1'(1).png");
+            var binStream = new MemoryStream();
+            byte[] binHdr = Encoding.ASCII.GetBytes("xof 0303bin 0032");
+            binStream.Write(binHdr, 0, binHdr.Length);
+            binStream.Write(new byte[] { 0x02, 0x00 }, 0, 2);
+            binStream.Write(BitConverter.GetBytes((uint)jpTexBytes.Length), 0, 4);
+            binStream.Write(jpTexBytes, 0, jpTexBytes.Length);
+            byte[] rawFallback = Encoding.ASCII.GetBytes("\0M1'.png\0bill(2).dds\0");
+            binStream.Write(rawFallback, 0, rawFallback.Length);
+
+            ParsedXModelResult binXRes = BveReferenceParser.ParseXModel(binStream.ToArray());
+            AssertTrue(binXRes.IsBinary && !binXRes.IsCompressed, "Binary .x detected cleanly");
+            AssertContainsPath(binXRes.TexturePaths, "京急 ビルM1'(1).png", "TOKEN_STRING Shift-JIS + space + parens + apostrophe extracted");
+            AssertNotContainsPath(binXRes.TexturePaths, "M1'(1).png", "TOKEN_STRING range suppresses partial suffix duplicate");
+            AssertContainsPath(binXRes.TexturePaths, "M1'.png", "Fallback scan keeps apostrophe");
+            AssertContainsPath(binXRes.TexturePaths, "bill(2).dds", "Fallback scan keeps parens");
+
+            // 3. Compressed .x (bzip)
+            byte[] bzipX = Encoding.ASCII.GetBytes("xof 0303bzip0032\x01\x02\x03\x04compressed");
+            ParsedXModelResult bzipRes = BveReferenceParser.ParseXModel(bzipX);
+            AssertTrue(bzipRes.IsBinary && bzipRes.IsCompressed, "bzip .x flagged IsCompressed");
+            AssertEqual(0, bzipRes.TexturePaths.Count, "bzip .x skips garbage binary scan");
+
+            // 4. CSV/B3D LoadTexture / SetTexture / [Texture] Load (daytime + nighttime)
+            IList<string> csvTex = BveReferenceParser.ParseCsvOrB3dModel(
+                "CreateMeshBuilder\n" +
+                "LoadTexture, day.png, night.png ; comment\n" +
+                "SetTexture, day2.bmp, night2.bmp # comment\n" +
+                "Load, not_a_texture.csv\n");
+            AssertContainsPath(csvTex, "day.png", "CSV daytime texture");
+            AssertContainsPath(csvTex, "night.png", "CSV nighttime texture");
+            AssertContainsPath(csvTex, "day2.bmp", "CSV SetTexture daytime");
+            AssertContainsPath(csvTex, "night2.bmp", "CSV SetTexture nighttime");
+            AssertNotContainsPath(csvTex, "not_a_texture.csv", "Load outside [Texture] ignored");
+
+            IList<string> b3dTex = BveReferenceParser.ParseCsvOrB3dModel(
+                "[MeshBuilder]\n" +
+                "Load ignored.png\n" +
+                "[Texture]\n" +
+                "Load day3.png, night3.png\n" +
+                "Load non_image_value\n");
+            AssertContainsPath(b3dTex, "day3.png", "B3D [Texture] Load daytime");
+            AssertContainsPath(b3dTex, "night3.png", "B3D [Texture] Load nighttime");
+            AssertNotContainsPath(b3dTex, "ignored.png", "B3D Load outside [Texture] ignored");
+            AssertNotContainsPath(b3dTex, "non_image_value", "B3D Load non-image skipped");
+
+            // 5. DriveIndex NFC / NFD normalization fallback
+            string nfdBus = "ハ\u3099ス.png";
+            string nfcBus = "バス.png";
+            string nfcPan = "パン.png";
+            string nfdPan = "ハ\u309aン.png";
+            var nfcIdx = new DriveIndex(new DriveIndexData
+            {
+                RootFolderId = "root",
+                Entries = new List<DriveIndexEntry>
+                {
+                    new DriveIndexEntry { FileId = "b1", Name = nfdBus, VirtualPath = @"Tex\" + nfdBus },
+                    new DriveIndexEntry { FileId = "p1", Name = nfcPan, VirtualPath = @"Tex\" + nfcPan }
+                }
+            });
+            DriveIndexEntry found;
+            AssertTrue(nfcIdx.TryGetByPath(@"Tex\" + nfcBus, out found) && found.FileId == "b1", "NFC query resolves NFD Drive entry");
+            AssertTrue(nfcIdx.TryGetByPath(@"Tex\" + nfdPan, out found) && found.FileId == "p1", "NFD query resolves NFC Drive entry");
+
+            // 6. DependencyResolver: C-ATS\20\DetailManager.dll recursive sync + vehicle-root protection + bzip warning
+            var files = new Dictionary<string, byte[]>(StringComparer.OrdinalIgnoreCase);
+            var entries = new List<DriveIndexEntry>();
+            Action<string, string, byte[]> addBytes = (id, path, bytes) =>
+            {
+                files[id] = bytes;
+                entries.Add(new DriveIndexEntry { FileId = id, Name = BvePathNormalizer.GetFileName(path), VirtualPath = path, Size = bytes.Length });
+            };
+
+            addBytes("sc", @"Scenarios\Run.txt", Encoding.UTF8.GetBytes(
+                "BveTs Scenario 2.00\n" +
+                "Route = Route\\Map.txt\n" +
+                "Vehicle = Trains\\607\\607.txt\n"));
+            addBytes("map", @"Scenarios\Route\Map.txt", Encoding.UTF8.GetBytes(
+                "BveTs Map 2.02\nStructure.Load('Str.csv');\n"));
+            addBytes("str", @"Scenarios\Route\Str.csv", Encoding.UTF8.GetBytes(
+                "BveTs Structure List 2.00\nc1, comp.x\n"));
+            addBytes("cx", @"Scenarios\Route\comp.x", bzipX);
+
+            addBytes("veh", @"Scenarios\Trains\607\607.txt", Encoding.UTF8.GetBytes(
+                "BveTs Vehicle 2.00\n" +
+                "Ats = ..\\C-ATS\\20\\DetailManager.dll\n" +
+                "Ats64 = RootHelper.dll\n"));
+            addBytes("dm", @"Scenarios\Trains\C-ATS\20\DetailManager.dll", new byte[] { 1 });
+            addBytes("cfg", @"Scenarios\Trains\C-ATS\20\config.ini", new byte[] { 2 });
+            addBytes("voice", @"Scenarios\Trains\C-ATS\20\Sub\Voice.wav", new byte[] { 3 });
+            addBytes("old", @"Scenarios\Trains\C-ATS\19\old.wav", new byte[] { 4 });
+            addBytes("rh", @"Scenarios\Trains\607\RootHelper.dll", new byte[] { 5 });
+            addBytes("unrelated", @"Scenarios\Trains\607\Sub\Unrelated.bin", new byte[] { 6 });
+
+            var index = new DriveIndex(new DriveIndexData { RootFolderId = "root", Entries = entries });
+            var resolver = new DependencyResolver(index, new MemoryContentReader(files));
+            DriveIndexEntry scEntry;
+            index.TryGetByPath(@"Scenarios\Run.txt", out scEntry);
+            var res = await resolver.ResolveAsync(scEntry, new DependencyResolverOptions { Is64BitTarget = true });
+            var paths = res.PlannedFiles.Select(f => f.VirtualPath).ToList();
+
+            AssertContainsPath(paths, @"Scenarios\Trains\C-ATS\20\config.ini", "C-ATS/20 config synced");
+            AssertContainsPath(paths, @"Scenarios\Trains\C-ATS\20\Sub\Voice.wav", "C-ATS/20 nested Voice.wav synced");
+            AssertNotContainsPath(paths, @"Scenarios\Trains\C-ATS\19\old.wav", "Sibling C-ATS/19 NOT synced");
+            AssertContainsPath(paths, @"Scenarios\Trains\607\RootHelper.dll", "Vehicle-root DLL synced");
+            AssertNotContainsPath(paths, @"Scenarios\Trains\607\Sub\Unrelated.bin", "Vehicle-root subfolder NOT auto-synced by DLL");
+            AssertTrue(res.Warnings.Any(w => w.Contains("Compressed .x model")), "Compressed .x emits specific warning");
         }
 
         private sealed class DelayedMemoryContentReader : IDriveContentReader

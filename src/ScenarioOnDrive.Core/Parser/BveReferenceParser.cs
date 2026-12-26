@@ -70,6 +70,7 @@ namespace ScenarioOnDrive.Core.Parser
     public sealed class ParsedXModelResult
     {
         public bool IsBinary { get; set; }
+        public bool IsCompressed { get; set; }
         public List<string> TexturePaths { get; set; } = new List<string>();
     }
 
@@ -109,14 +110,6 @@ namespace ScenarioOnDrive.Core.Parser
 
         private static readonly Regex TextXTextureRegex = new Regex(
             @"TextureFilename\s*\{\s*""([^""]+)""",
-            RegexOptions.IgnoreCase | RegexOptions.Compiled);
-
-        private static readonly Regex BinaryTextureScanRegex = new Regex(
-            @"[A-Za-z0-9_\-\./\\\u3000-\u9FFF\uFF00-\uFFEF]{1,200}\.(?:png|bmp|jpe?g|dds|tga|gif|tiff?)",
-            RegexOptions.IgnoreCase | RegexOptions.Compiled);
-
-        private static readonly Regex CsvB3dTextureRegex = new Regex(
-            @"\b(?:LoadTexture|SetTexture)\s*[,\s]\s*([^,\r\n#;]+)",
             RegexOptions.IgnoreCase | RegexOptions.Compiled);
 
         private static readonly Regex KeyValueRegex = new Regex(
@@ -904,7 +897,8 @@ namespace ScenarioOnDrive.Core.Parser
             if (isText)
             {
                 result.IsBinary = false;
-                string text = Encoding.UTF8.GetString(bytes);
+                // Text .x files from Japanese BVE addons are often Shift-JIS rather than UTF-8.
+                string text = Text.BveEncodingDetector.Decode(bytes).Text;
                 foreach (Match m in TextXTextureRegex.Matches(text))
                 {
                     string tex = m.Groups[1].Value.Trim().Replace("\\\\", "\\");
@@ -916,8 +910,18 @@ namespace ScenarioOnDrive.Core.Parser
                 return result;
             }
 
+            if (header.StartsWith("xof ", StringComparison.OrdinalIgnoreCase) &&
+                (header.IndexOf("bzip", StringComparison.OrdinalIgnoreCase) >= 0 ||
+                 header.IndexOf("tzip", StringComparison.OrdinalIgnoreCase) >= 0))
+            {
+                result.IsBinary = true;
+                result.IsCompressed = true;
+                return result;
+            }
+
             result.IsBinary = true;
-            // Fast linear scan for uncompressed binary .x files (avoids ISO-8859-1 string copy and regex overhead on large models).
+            // First scan length-prefixed DirectX TOKEN_STRING records (handles UTF-8/Shift-JIS, spaces, parens, apostrophes),
+            // then run the fast ASCII linear fallback for any non-tokenized strings outside already-matched ranges.
             result.TexturePaths.AddRange(ScanBinaryXTextureNames(bytes));
             return result;
         }
@@ -931,11 +935,61 @@ namespace ScenarioOnDrive.Core.Parser
         {
             var results = new List<string>();
             var seen = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+            var coveredRanges = new List<Tuple<int, int>>();
             int len = bytes.Length;
 
+            // Pass 1: DirectX binary TOKEN_STRING (0x02, 0x00) + uint32 little-endian length + bytes
+            for (int i = 0; i <= len - 10; i++)
+            {
+                if (bytes[i] != 0x02 || bytes[i + 1] != 0x00)
+                {
+                    continue;
+                }
+
+                uint strLen = (uint)bytes[i + 2] |
+                              ((uint)bytes[i + 3] << 8) |
+                              ((uint)bytes[i + 4] << 16) |
+                              ((uint)bytes[i + 5] << 24);
+                if (strLen < 5 || strLen > 260)
+                {
+                    continue;
+                }
+
+                int payloadStart = i + 6;
+                int payloadEnd = payloadStart + (int)strLen;
+                if (payloadEnd > len)
+                {
+                    continue;
+                }
+
+                if (!IsValidBinaryStringTexturePayload(bytes, payloadStart, payloadEnd))
+                {
+                    continue;
+                }
+
+                var slice = new byte[strLen];
+                Buffer.BlockCopy(bytes, payloadStart, slice, 0, (int)strLen);
+                string decoded = Text.BveEncodingDetector.Decode(slice).Text.Trim().Replace("\\\\", "\\");
+                if (decoded.Length > 0 && ImageExtensions.Contains(BvePathNormalizer.GetExtension(decoded)))
+                {
+                    if (seen.Add(decoded))
+                    {
+                        results.Add(decoded);
+                    }
+                    coveredRanges.Add(Tuple.Create(payloadStart, payloadEnd));
+                    i = payloadEnd - 1;
+                }
+            }
+
+            // Pass 2: Fallback linear ASCII scan (for null-terminated/raw blobs not using TOKEN_STRING)
             for (int i = 1; i < len - 3; i++)
             {
                 if (bytes[i] != (byte)'.')
+                {
+                    continue;
+                }
+
+                if (IsOffsetInsideRanges(i, coveredRanges))
                 {
                     continue;
                 }
@@ -970,6 +1024,61 @@ namespace ScenarioOnDrive.Core.Parser
             }
 
             return results;
+        }
+
+        private static bool IsValidBinaryStringTexturePayload(byte[] bytes, int start, int end)
+        {
+            // Must end with a known image extension (ASCII) and contain no control chars or forbidden Windows path chars.
+            bool hasExt = false;
+            for (int e = 0; e < BinaryTextureExts.Length; e++)
+            {
+                string ext = BinaryTextureExts[e];
+                int extStart = end - ext.Length;
+                if (extStart <= start) continue;
+                bool match = true;
+                for (int k = 0; k < ext.Length; k++)
+                {
+                    byte b = bytes[extStart + k];
+                    if (b >= (byte)'A' && b <= (byte)'Z') b = (byte)(b + 32);
+                    if (b != (byte)ext[k])
+                    {
+                        match = false;
+                        break;
+                    }
+                }
+                if (match)
+                {
+                    hasExt = true;
+                    break;
+                }
+            }
+            if (!hasExt)
+            {
+                return false;
+            }
+
+            for (int p = start; p < end; p++)
+            {
+                byte b = bytes[p];
+                if (b < 0x20 || b == (byte)':' || b == (byte)'*' || b == (byte)'?' ||
+                    b == (byte)'"' || b == (byte)'<' || b == (byte)'>' || b == (byte)'|')
+                {
+                    return false;
+                }
+            }
+            return true;
+        }
+
+        private static bool IsOffsetInsideRanges(int offset, List<Tuple<int, int>> ranges)
+        {
+            for (int i = 0; i < ranges.Count; i++)
+            {
+                if (offset >= ranges[i].Item1 && offset < ranges[i].Item2)
+                {
+                    return true;
+                }
+            }
+            return false;
         }
 
         private static string MatchBinaryTextureExt(byte[] bytes, int dotIndex)
@@ -1011,27 +1120,80 @@ namespace ScenarioOnDrive.Core.Parser
             return (b >= (byte)'A' && b <= (byte)'Z') ||
                    (b >= (byte)'a' && b <= (byte)'z') ||
                    (b >= (byte)'0' && b <= (byte)'9') ||
-                   b == (byte)'_' || b == (byte)'-' || b == (byte)'.' || b == (byte)'/' || b == (byte)'\\';
+                   b == (byte)'_' || b == (byte)'-' || b == (byte)'.' ||
+                   b == (byte)'/' || b == (byte)'\\' || b == (byte)'\'' ||
+                   b == (byte)'(' || b == (byte)')';
         }
 
         public static IList<string> ParseCsvOrB3dModel(string text)
         {
             var paths = new List<string>();
+            bool inB3dTextureSection = false;
             foreach (string rawLine in SplitLines(text))
             {
                 string line = StripLineComment(rawLine, allowDoubleSlash: true, allowSemicolon: true).Trim();
                 if (line.Length == 0) continue;
 
-                foreach (Match m in CsvB3dTextureRegex.Matches(line))
+                if (line[0] == '[' && line[line.Length - 1] == ']')
                 {
-                    string value = Unquote(m.Groups[1].Value.Trim());
-                    if (!string.IsNullOrWhiteSpace(value))
-                    {
-                        paths.Add(value);
-                    }
+                    inB3dTextureSection = string.Equals(line, "[Texture]", StringComparison.OrdinalIgnoreCase);
+                    continue;
+                }
+
+                string argsText = null;
+                bool requireImageExt = false;
+                if (TryStripModelTextureCommand(line, "LoadTexture", out argsText) ||
+                    TryStripModelTextureCommand(line, "SetTexture", out argsText))
+                {
+                    requireImageExt = false;
+                }
+                else if (inB3dTextureSection && TryStripModelTextureCommand(line, "Load", out argsText))
+                {
+                    requireImageExt = true;
+                }
+                else
+                {
+                    continue;
+                }
+
+                // CSV/B3D LoadTexture, SetTexture, and B3D [Texture] Load accept up to 2 textures: DaytimeTexture, NighttimeTexture.
+                List<string> args = SplitArguments(argsText);
+                int maxArgs = Math.Min(2, args.Count);
+                for (int i = 0; i < maxArgs; i++)
+                {
+                    string value = Unquote(args[i]);
+                    if (string.IsNullOrWhiteSpace(value)) continue;
+                    if (requireImageExt && !ImageExtensions.Contains(BvePathNormalizer.GetExtension(value))) continue;
+                    paths.Add(value);
                 }
             }
             return paths;
+        }
+
+        private static bool TryStripModelTextureCommand(string line, string command, out string argsText)
+        {
+            argsText = null;
+            if (line.Length <= command.Length ||
+                string.Compare(line, 0, command, 0, command.Length, StringComparison.OrdinalIgnoreCase) != 0)
+            {
+                return false;
+            }
+            int pos = command.Length;
+            char sep = line[pos];
+            if (sep != ',' && !char.IsWhiteSpace(sep))
+            {
+                return false;
+            }
+            while (pos < line.Length && char.IsWhiteSpace(line[pos]))
+            {
+                pos++;
+            }
+            if (pos < line.Length && line[pos] == ',')
+            {
+                pos++;
+            }
+            argsText = line.Substring(pos).Trim();
+            return argsText.Length > 0;
         }
 
         public static IList<string> ParseDetailModules(string text)
