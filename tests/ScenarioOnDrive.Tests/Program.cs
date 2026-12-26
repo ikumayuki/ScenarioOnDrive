@@ -47,6 +47,7 @@ namespace ScenarioOnDrive.Tests
                 AsyncTest("GoogleDriveApiClient_BulkIndexAndShortcuts", TestDriveBulkIndex),
                 SyncTest("DriveIndexStore_BinaryRoundTripJsonFallbackAndBfs", TestDriveIndexBinaryStoreAndBfs),
                 SyncTest("DriveIndex_ScaleSmoke100kEntries", TestDriveIndexScaleSmoke),
+                AsyncTest("ScenarioFiltering_PrefixRulesHeaderAndRangeApis", TestScenarioFilteringAndHeaderVerification),
                 AsyncTest("ScenarioSyncOrchestrator_EndToEndDeleteAndLearn", TestOrchestratorEndToEnd),
                 SyncTest("HelperProtocol_ArgsAndJsonRoundTrip", TestHelperProtocol)
             };
@@ -1015,6 +1016,127 @@ namespace ScenarioOnDrive.Tests
             private readonly Action<T> _callback;
             public SyncProgress(Action<T> callback) { _callback = callback; }
             public void Report(T value) { _callback(value); }
+        }
+
+        private static async Task TestScenarioFilteringAndHeaderVerification()
+        {
+            // Heuristic filter excludes real-world rolling-stock/panel/parameters/notch files
+            string[] excluded =
+            {
+                @"shallowf\221\vehicle_a_4.txt",
+                @"shallowf\221\vehicle_kn_8.txt",
+                @"shallowf\225\connect\notch\notch5000.txt",
+                @"shallowf\225\connect\parameters5000_8.txt",
+                @"shallowf\225\connect\parameters_12.txt",
+                @"shallowf\225\connect\vehicle5000_8.txt",
+                @"shallowf\225\connect\vehicle_12.txt",
+                @"shallowf\225\iz_hanwa\panel5000_122H.txt",
+                @"Chuo\map_rapid.txt",
+                @"Chuo\manuals\guide.txt",
+                @"Chuo\はじめに.txt"
+            };
+            foreach (string path in excluded)
+            {
+                AssertTrue(!DriveIndex.IsLikelyScenarioCandidate(path), "Should exclude non-scenario: " + path);
+            }
+
+            string[] kept =
+            {
+                @"Chuo\Rapid_221.txt",
+                @"Maple\Maple.txt",
+                @"Route\Special.txt",
+                @"shallowf\225_5000_Hanwa.txt"
+            };
+            foreach (string path in kept)
+            {
+                AssertTrue(DriveIndex.IsLikelyScenarioCandidate(path), "Should keep scenario candidate: " + path);
+            }
+
+            // Header inspection: Shift-JIS, truncated UTF-8 BOM, prose mentioning BveTs Scenario, Vehicle header, empty
+            Encoding sjis = Encoding.GetEncoding(932);
+            byte[] sjisBytes = sjis.GetBytes("BveTs Scenario 2.00:shift_jis\r\nTitle = 特急しなの1号\r\nRouteTitle = 中央西線\r\nVehicleTitle = 383系\r\n");
+            ScenarioHeaderInfo sjisInfo = BveReferenceParser.InspectScenarioHeader(sjisBytes, isTruncated: false);
+            AssertTrue(sjisInfo.IsScenario, "Shift-JIS scenario detected");
+            AssertEqual("特急しなの1号", sjisInfo.Title, "Shift-JIS title");
+            AssertEqual("中央西線", sjisInfo.RouteTitle, "Shift-JIS route title");
+            AssertEqual("383系", sjisInfo.VehicleTitle, "Shift-JIS vehicle title");
+
+            byte[] utf8Full = new byte[] { 0xEF, 0xBB, 0xBF }.Concat(
+                Encoding.UTF8.GetBytes("BveTs Scenario 2.00:utf-8\nTitle = 阪和線快速\nRoute = Map.txt\nComment = あいうえお\n")).ToArray();
+            byte[] utf8CutMidChar = utf8Full.Take(utf8Full.Length - 2).ToArray(); // cut inside trailing 'お' + '\n'
+            ScenarioHeaderInfo utf8Info = BveReferenceParser.InspectScenarioHeader(utf8CutMidChar, isTruncated: true);
+            AssertTrue(utf8Info.IsScenario, "Truncated UTF-8 scenario detected");
+            AssertEqual("阪和線快速", utf8Info.Title, "Truncated UTF-8 title decoded cleanly");
+
+            byte[] readmeMentioning = Encoding.UTF8.GetBytes("このフォルダは BveTs Scenario 2.00 形式です。\nBveTs Scenario 2.00\n");
+            AssertTrue(!BveReferenceParser.InspectScenarioHeader(readmeMentioning).IsScenario, "ReadMe prose rejected");
+            AssertTrue(!BveReferenceParser.InspectScenarioHeader(Encoding.UTF8.GetBytes("BveTs Vehicle 2.00\n")).IsScenario, "Vehicle header rejected");
+            AssertTrue(!BveReferenceParser.InspectScenarioHeader(new byte[0]).IsScenario, "Empty file rejected");
+
+            // API client: FindFileIdsByFullTextAsync and ReadHeaderBytesAsync (Range + 416)
+            var handler = new MockHttpHandler(req =>
+            {
+                string url = req.RequestUri.ToString();
+                string unescaped = Uri.UnescapeDataString(url);
+                if (unescaped.Contains("fullText contains 'BveTs Scenario'"))
+                {
+                    AssertTrue(url.Contains("spaces=drive"), "fullText uses spaces=drive");
+                    AssertTrue(!url.Contains("orderBy"), "fullText omits orderBy");
+                    if (!url.Contains("pageToken=ft2"))
+                    {
+                        return JsonResp(HttpStatusCode.OK, "{\"nextPageToken\":\"ft2\",\"files\":[{\"id\":\"s1\"}]}");
+                    }
+                    return JsonResp(HttpStatusCode.OK, "{\"files\":[{\"id\":\"s2\"}]}");
+                }
+                if (url.Contains("/files/s1?alt=media"))
+                {
+                    AssertTrue(req.Headers.Range != null && req.Headers.Range.Ranges.First().To == 1535, "Range header requests 0-1535");
+                    return new HttpResponseMessage(HttpStatusCode.PartialContent) { Content = new ByteArrayContent(sjisBytes) };
+                }
+                if (url.Contains("/files/empty?alt=media"))
+                {
+                    return new HttpResponseMessage(HttpStatusCode.RequestedRangeNotSatisfiable);
+                }
+                return JsonResp(HttpStatusCode.NotFound, "{\"error\":{\"code\":404,\"message\":\"Not found\"}}");
+            });
+
+            var client = new GoogleDriveApiClient(new StaticTokenProvider("tok"), new HttpClient(handler), maxRetries: 1, baseRetryDelay: TimeSpan.FromMilliseconds(1));
+            HashSet<string> ids = await client.FindFileIdsByFullTextAsync("BveTs Scenario");
+            AssertEqual(2, ids.Count, "fullText paginated 2 IDs");
+            AssertTrue(ids.Contains("s1") && ids.Contains("s2"), "fullText contains s1 and s2");
+
+            HeaderReadResult hdr = await client.ReadHeaderBytesAsync(new DriveIndexEntry { FileId = "s1", Size = 5000 }, 1536);
+            AssertTrue(hdr.IsTruncated, "Partial content with larger Size marked truncated");
+            AssertTrue(BveReferenceParser.InspectScenarioHeader(hdr.Bytes, hdr.IsTruncated).IsScenario, "Range header parsed as scenario");
+
+            HeaderReadResult emptyHdr = await client.ReadHeaderBytesAsync(new DriveIndexEntry { FileId = "empty", Size = 0 }, 1536);
+            AssertEqual(0, emptyHdr.Bytes.Length, "416 returns empty header");
+
+            // ScenarioHeaderStore persistence and fingerprint invalidation
+            string cachePath = Path.Combine(Path.GetTempPath(), "sod_hdr_" + Guid.NewGuid().ToString("N") + ".json");
+            try
+            {
+                var entry1 = new DriveIndexEntry { FileId = "s1", VirtualPath = @"Line\Run.txt", Size = 100, Md5Checksum = "m1", ModifiedTimeUtc = "2026-12-01T00:00:00Z" };
+                var entry2 = new DriveIndexEntry { FileId = "v1", VirtualPath = @"Line\Veh.txt", Size = 200, Md5Checksum = "m2", ModifiedTimeUtc = "2026-12-01T00:00:00Z" };
+                var idx = new DriveIndex(new DriveIndexData { RootFolderId = "root", Entries = new List<DriveIndexEntry> { entry1, entry2 } });
+
+                var store = new ScenarioHeaderStore(cachePath);
+                store.Upsert(entry1, sjisInfo);
+                store.Upsert(entry2, new ScenarioHeaderInfo { IsScenario = false });
+                store.Save();
+
+                var reloaded = new ScenarioHeaderStore(cachePath);
+                AssertEqual(1, reloaded.CountVerifiedScenarios(idx), "Reloaded store counts 1 verified scenario");
+                AssertEqual(@"Line\Run.txt", reloaded.GetVerifiedScenarios(idx)[0].VirtualPath, "Verified scenario matches");
+
+                entry1.Md5Checksum = "m1_changed";
+                ScenarioHeaderCacheEntry cachedAfterChange;
+                AssertTrue(!reloaded.TryGetValid(entry1, out cachedAfterChange), "Changed MD5 invalidates cached header");
+            }
+            finally
+            {
+                if (File.Exists(cachePath)) File.Delete(cachePath);
+            }
         }
 
         private static async Task TestOrchestratorEndToEnd()

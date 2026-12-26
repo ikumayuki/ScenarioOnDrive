@@ -357,21 +357,39 @@ namespace ScenarioOnDrive.Core.Index
             return result;
         }
 
-        private static readonly HashSet<string> KnownNonScenarioFileNames = new HashSet<string>(StringComparer.OrdinalIgnoreCase)
+        private static readonly string[] KnownNonScenarioPrefixes =
         {
-            "map.txt", "vehicle.txt", "panel.txt", "sound.txt", "sounds.txt", "sounds3d.txt",
-            "structures.txt", "structure.txt", "stations.txt", "station.txt",
-            "signals.txt", "signal.txt", "beacons.txt", "beacon.txt",
-            "readme.txt", "license.txt", "changelog.txt", "history.txt", "manual.txt",
-            "detailmodules.txt", "detailmodulesx64.txt", "atsmotorconfig.txt", "notch.txt",
-            "parameters.txt", "performance.txt", "はじめに.txt", "readme_jp.txt"
+            "vehicle", "panel", "parameters", "parameter", "notch", "map",
+            "sound", "sounds", "sounds3d", "sound3d",
+            "structure", "structures", "station", "stations",
+            "signal", "signals", "beacon", "beacons",
+            "readme", "read_me", "license", "changelog", "history", "manual",
+            "detailmodules", "atsmotorconfig", "performance", "perf",
+            "credit", "credits", "copyright", "eula", "howto", "how_to",
+            "update", "memo",
+            "はじめに", "初め", "必読", "説明", "取扱", "導入", "注意",
+            "更新履歴", "利用規約", "ライセンス", "マニュアル", "クレジット",
+            "覚書", "メモ", "編成表"
         };
 
         private static readonly HashSet<string> KnownAssetFolderNames = new HashSet<string>(StringComparer.OrdinalIgnoreCase)
         {
             "ats", "ats32", "ats64", "plugin", "plugins", "bveexplugins", "atsexplugins",
-            "mapplugins", "vehicleplugins", "detailmanager", "sounds", "sound",
-            "structures", "structure", "textures", "texture", "models", "panel", "images", "bveex.richload"
+            "mapplugin", "mapplugins", "vehicleplugin", "vehicleplugins", "detailmanager",
+            "sounds", "sound", "sounds3d", "sound3d", "audio", "voice", "bgm", "se",
+            "announcement", "announcements",
+            "structures", "structure", "textures", "texture", "models", "model",
+            "panel", "panels", "cab", "cabs", "images", "image", "img",
+            "bveex.richload", "richload",
+            "notch", "parameters", "parameter", "performance", "motor", "brake",
+            "manual", "manuals", "doc", "docs", "document", "documents",
+            "readme", "license", "licenses", "info", "help", "update", "updater",
+            "maps", "include", "includes", "submap", "common", "shared",
+            "config", "cfg", "settings", "log", "logs", "backup", "old",
+            "source", "src", "tool", "tools", "script", "scripts",
+            "font", "fonts", "shader", "shaders", "lib", "libs",
+            "timetable", "diagram",
+            "説明書", "資料", "マニュアル", "ドキュメント", "旧版", "バックアップ", "素材", "音声", "画像"
         };
 
         public IList<DriveIndexEntry> FindScenarioCandidates(bool filterKnownNonScenarios = false)
@@ -384,31 +402,66 @@ namespace ScenarioOnDrive.Core.Index
                 .ToList();
         }
 
-        private static bool IsLikelyScenarioCandidate(string virtualPath)
+        public static bool IsLikelyScenarioCandidate(string virtualPath)
         {
             string fileName = BvePathNormalizer.GetFileName(virtualPath);
-            if (KnownNonScenarioFileNames.Contains(fileName))
+            string baseName = BvePathNormalizer.GetFileNameWithoutExtension(fileName);
+            if (HasNonScenarioPrefix(baseName))
             {
                 return false;
             }
-            if (fileName.StartsWith("readme", StringComparison.OrdinalIgnoreCase) ||
-                fileName.StartsWith("license", StringComparison.OrdinalIgnoreCase) ||
-                fileName.StartsWith("detailmodules", StringComparison.OrdinalIgnoreCase))
-            {
-                return false;
-            }
+
             string dir = BvePathNormalizer.GetDirectoryName(virtualPath);
             if (!string.IsNullOrEmpty(dir))
             {
-                foreach (string seg in dir.Split('\\'))
+                int start = 0;
+                while (start < dir.Length)
                 {
+                    int slash = dir.IndexOf('\\', start);
+                    string seg = slash < 0 ? dir.Substring(start) : dir.Substring(start, slash - start);
                     if (KnownAssetFolderNames.Contains(seg))
                     {
                         return false;
                     }
+                    if (slash < 0) break;
+                    start = slash + 1;
                 }
             }
             return true;
+        }
+
+        private static bool HasNonScenarioPrefix(string baseName)
+        {
+            if (string.IsNullOrEmpty(baseName))
+            {
+                return true;
+            }
+            for (int i = 0; i < KnownNonScenarioPrefixes.Length; i++)
+            {
+                string prefix = KnownNonScenarioPrefixes[i];
+                if (!baseName.StartsWith(prefix, StringComparison.OrdinalIgnoreCase))
+                {
+                    continue;
+                }
+                if (baseName.Length == prefix.Length)
+                {
+                    return true;
+                }
+                // For non-ASCII Japanese prefixes (e.g. "はじめに", "更新履歴"), prefix match is sufficient.
+                if (prefix[0] > 127)
+                {
+                    return true;
+                }
+                // For ASCII prefixes (e.g. "vehicle", "panel", "map"), require boundary or digit
+                // so names like "Maple.txt" or "Special.txt" are kept while "vehicle_a_4.txt",
+                // "panel5000_122H.txt", "parameters5000_8.txt", "notch5000.txt" are excluded.
+                char next = baseName[prefix.Length];
+                if (char.IsDigit(next) || !char.IsLetter(next))
+                {
+                    return true;
+                }
+            }
+            return false;
         }
 
         public static int CompareModifiedTime(string leftIso, string rightIso)

@@ -40,6 +40,12 @@ namespace ScenarioOnDrive.Core.Drive
         public string CurrentFolderPath { get; set; } = string.Empty;
     }
 
+    public sealed class HeaderReadResult
+    {
+        public byte[] Bytes { get; set; } = new byte[0];
+        public bool IsTruncated { get; set; }
+    }
+
     /// <summary>
     /// Lightweight Google Drive API v3 client using pure BCL HttpClient and DataContractJsonSerializer.
     /// Includes shared-drive flags, trashed=false filtering, pagination, shortcut tracking,
@@ -649,6 +655,150 @@ namespace ScenarioOnDrive.Core.Drive
             {
                 await DownloadToStreamAsync(entry, ms, acknowledgeAbuse: false, cancellationToken: cancellationToken).ConfigureAwait(false);
                 return ms.ToArray();
+            }
+        }
+
+        public async Task<HashSet<string>> FindFileIdsByFullTextAsync(string phrase, CancellationToken cancellationToken = default(CancellationToken))
+        {
+            var ids = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+            if (string.IsNullOrWhiteSpace(phrase))
+            {
+                return ids;
+            }
+
+            string q = $"fullText contains '{EscapeDriveQueryValue(phrase)}' and trashed = false";
+            string encodedQ = Uri.EscapeDataString(q);
+            string encodedFields = Uri.EscapeDataString("nextPageToken,files(id)");
+            string pageToken = null;
+
+            do
+            {
+                cancellationToken.ThrowIfCancellationRequested();
+                var url = new StringBuilder();
+                url.Append(BaseApiUrl).Append("/files?q=").Append(encodedQ);
+                url.Append("&spaces=drive&pageSize=1000");
+                url.Append("&fields=").Append(encodedFields);
+                url.Append("&supportsAllDrives=true&includeItemsFromAllDrives=true");
+                if (!string.IsNullOrEmpty(pageToken))
+                {
+                    url.Append("&pageToken=").Append(Uri.EscapeDataString(pageToken));
+                }
+
+                byte[] bodyBytes = await SendGetBytesWithRetryAsync(url.ToString(), null, cancellationToken).ConfigureAwait(false);
+                DriveFileListResponse resp;
+                using (var ms = new MemoryStream(bodyBytes, writable: false))
+                {
+                    resp = JsonFileStore.DeserializeFromStream<DriveFileListResponse>(ms);
+                }
+                if (resp?.Files != null)
+                {
+                    for (int i = 0; i < resp.Files.Count; i++)
+                    {
+                        DriveFileDto dto = resp.Files[i];
+                        if (dto != null && !string.IsNullOrEmpty(dto.Id))
+                        {
+                            ids.Add(dto.Id);
+                        }
+                    }
+                }
+                pageToken = resp?.NextPageToken;
+            }
+            while (!string.IsNullOrEmpty(pageToken));
+
+            return ids;
+        }
+
+        public async Task<HeaderReadResult> ReadHeaderBytesAsync(
+            DriveIndexEntry entry,
+            int maxBytes = 1536,
+            CancellationToken cancellationToken = default(CancellationToken))
+        {
+            if (entry == null)
+            {
+                throw new ArgumentNullException(nameof(entry));
+            }
+            if (maxBytes < 64) maxBytes = 64;
+
+            string effectiveId = entry.EffectiveFileId;
+            string url = $"{BaseApiUrl}/files/{Uri.EscapeDataString(effectiveId)}?alt=media&supportsAllDrives=true";
+            string resourceKeyHeader = BuildResourceKeyHeader(effectiveId, entry.ResourceKey);
+
+            for (int attempt = 0; ; attempt++)
+            {
+                cancellationToken.ThrowIfCancellationRequested();
+                string token = await _tokenProvider.GetValidAccessTokenAsync(cancellationToken).ConfigureAwait(false);
+
+                try
+                {
+                    using (var request = new HttpRequestMessage(HttpMethod.Get, url))
+                    {
+                        request.Headers.Authorization = new AuthenticationHeaderValue("Bearer", token);
+                        request.Headers.Range = new RangeHeaderValue(0, maxBytes - 1);
+                        if (!string.IsNullOrEmpty(resourceKeyHeader))
+                        {
+                            request.Headers.TryAddWithoutValidation("X-Goog-Drive-Resource-Keys", resourceKeyHeader);
+                        }
+
+                        using (HttpResponseMessage response = await _http.SendAsync(request, HttpCompletionOption.ResponseHeadersRead, cancellationToken).ConfigureAwait(false))
+                        {
+                            if (response.StatusCode == HttpStatusCode.RequestedRangeNotSatisfiable)
+                            {
+                                return new HeaderReadResult { Bytes = new byte[0], IsTruncated = false };
+                            }
+
+                            if (response.IsSuccessStatusCode)
+                            {
+                                using (Stream netStream = await response.Content.ReadAsStreamAsync().ConfigureAwait(false))
+                                using (var ms = new MemoryStream(maxBytes))
+                                {
+                                    byte[] buffer = new byte[Math.Min(1024, maxBytes)];
+                                    int remaining = maxBytes;
+                                    bool hitLimit = false;
+                                    while (remaining > 0)
+                                    {
+                                        int read = await netStream.ReadAsync(buffer, 0, Math.Min(buffer.Length, remaining), cancellationToken).ConfigureAwait(false);
+                                        if (read <= 0) break;
+                                        ms.Write(buffer, 0, read);
+                                        remaining -= read;
+                                    }
+                                    if (remaining == 0)
+                                    {
+                                        hitLimit = true;
+                                    }
+
+                                    bool isTruncated =
+                                        (response.StatusCode == HttpStatusCode.PartialContent && (entry.Size <= 0 || entry.Size > ms.Length)) ||
+                                        (hitLimit && (entry.Size <= 0 || entry.Size > ms.Length));
+
+                                    return new HeaderReadResult { Bytes = ms.ToArray(), IsTruncated = isTruncated };
+                                }
+                            }
+
+                            string errBody = await response.Content.ReadAsStringAsync().ConfigureAwait(false);
+                            DriveApiException apiEx = ParseError((int)response.StatusCode, errBody, entry);
+                            if (!ShouldRetry(apiEx.StatusCode, apiEx.Reason) || attempt >= _maxRetries)
+                            {
+                                ThrowTypedException(apiEx, entry);
+                            }
+                        }
+                    }
+                }
+                catch (HttpRequestException ex)
+                {
+                    if (attempt >= _maxRetries)
+                    {
+                        throw new DriveApiException(0, "network_error", $"Network error reading header for '{entry.VirtualPath}': {ex.Message}", ex);
+                    }
+                }
+                catch (TaskCanceledException)
+                {
+                    if (cancellationToken.IsCancellationRequested || attempt >= _maxRetries)
+                    {
+                        throw;
+                    }
+                }
+
+                await DelayBackoffAsync(attempt, cancellationToken).ConfigureAwait(false);
             }
         }
 

@@ -27,9 +27,19 @@ namespace ScenarioOnDrive.Core.Parser
     public sealed class ParsedScenarioFile
     {
         public string Title { get; set; } = string.Empty;
+        public string RouteTitle { get; set; } = string.Empty;
+        public string VehicleTitle { get; set; } = string.Empty;
         public List<string> Routes { get; set; } = new List<string>();
         public List<string> Vehicles { get; set; } = new List<string>();
         public List<string> Images { get; set; } = new List<string>();
+    }
+
+    public sealed class ScenarioHeaderInfo
+    {
+        public bool IsScenario { get; set; }
+        public string Title { get; set; } = string.Empty;
+        public string RouteTitle { get; set; } = string.Empty;
+        public string VehicleTitle { get; set; } = string.Empty;
     }
 
     public sealed class ParsedVehicleFile
@@ -122,6 +132,12 @@ namespace ScenarioOnDrive.Core.Parser
                     case "title":
                         result.Title = Unquote(rawValue);
                         break;
+                    case "routetitle":
+                        result.RouteTitle = Unquote(rawValue);
+                        break;
+                    case "vehicletitle":
+                        result.VehicleTitle = Unquote(rawValue);
+                        break;
                     case "route":
                         foreach (string alt in SplitWeightedAlternatives(rawValue))
                             result.Routes.Add(alt);
@@ -137,6 +153,100 @@ namespace ScenarioOnDrive.Core.Parser
                 }
             }
             return result;
+        }
+
+        public static ScenarioHeaderInfo InspectScenarioHeader(byte[] bytes, bool isTruncated = false)
+        {
+            var info = new ScenarioHeaderInfo();
+            if (bytes == null || bytes.Length == 0)
+            {
+                return info;
+            }
+
+            byte[] safeBytes = isTruncated ? TrimIncompleteTrailingLine(bytes) : bytes;
+            Text.DecodedText decoded = Text.BveEncodingDetector.Decode(safeBytes);
+            if (string.IsNullOrEmpty(decoded?.Text))
+            {
+                return info;
+            }
+
+            string firstLine = null;
+            foreach (string rawLine in SplitLines(decoded.Text))
+            {
+                string trimmed = rawLine.Trim();
+                if (trimmed.Length > 0)
+                {
+                    firstLine = trimmed;
+                    break;
+                }
+            }
+
+            if (string.IsNullOrEmpty(firstLine) || !IsBveScenarioHeaderLine(firstLine))
+            {
+                return info;
+            }
+
+            info.IsScenario = true;
+            ParsedScenarioFile parsed = ParseScenario(decoded.Text);
+            info.Title = parsed.Title ?? string.Empty;
+            info.RouteTitle = parsed.RouteTitle ?? string.Empty;
+            info.VehicleTitle = parsed.VehicleTitle ?? string.Empty;
+            return info;
+        }
+
+        private static bool IsBveScenarioHeaderLine(string trimmedFirstLine)
+        {
+            const string header = "BveTs Scenario";
+            if (!trimmedFirstLine.StartsWith(header, StringComparison.OrdinalIgnoreCase))
+            {
+                return false;
+            }
+            if (trimmedFirstLine.Length == header.Length)
+            {
+                return true;
+            }
+            char next = trimmedFirstLine[header.Length];
+            return char.IsWhiteSpace(next) || next == ':';
+        }
+
+        private static byte[] TrimIncompleteTrailingLine(byte[] bytes)
+        {
+            // Avoid splitting a multi-byte UTF-8 / Shift-JIS / UTF-16 character at a Range byte boundary.
+            if (bytes.Length >= 2 && bytes[0] == 0xFF && bytes[1] == 0xFE)
+            {
+                for (int i = bytes.Length - 2; i >= 2; i -= 2)
+                {
+                    if (bytes[i] == 0x0A && bytes[i + 1] == 0x00)
+                    {
+                        var trimmed = new byte[i + 2];
+                        Buffer.BlockCopy(bytes, 0, trimmed, 0, trimmed.Length);
+                        return trimmed;
+                    }
+                }
+                return bytes;
+            }
+            if (bytes.Length >= 2 && bytes[0] == 0xFE && bytes[1] == 0xFF)
+            {
+                for (int i = bytes.Length - 2; i >= 2; i -= 2)
+                {
+                    if (bytes[i] == 0x00 && bytes[i + 1] == 0x0A)
+                    {
+                        var trimmed = new byte[i + 2];
+                        Buffer.BlockCopy(bytes, 0, trimmed, 0, trimmed.Length);
+                        return trimmed;
+                    }
+                }
+                return bytes;
+            }
+
+            int lastLf = Array.LastIndexOf(bytes, (byte)0x0A);
+            if (lastLf > 0 && lastLf < bytes.Length - 1)
+            {
+                var trimmed = new byte[lastLf + 1];
+                Buffer.BlockCopy(bytes, 0, trimmed, 0, trimmed.Length);
+                return trimmed;
+            }
+            return bytes;
         }
 
         public static ParsedVehicleFile ParseVehicle(string text)
