@@ -23,14 +23,13 @@ namespace ScenarioOnDrive.Plugin
     [Plugin(PluginType.Extension)]
     internal sealed class PluginMain : AssemblyPluginBase, IExtension
     {
-        private readonly ToolStripMenuItem _openLauncherMenuItem;
-        private readonly ToolStripMenuItem _resyncMenuItem;
+        private ToolStripMenuItem _openLauncherMenuItem;
+        private ToolStripMenuItem _resyncMenuItem;
         private readonly string _dataDirectory;
         private readonly string _ipcDirectory;
         private readonly string _logFilePath;
         private readonly object _logSync = new object();
 
-        private bool _suppressMenuEvent;
         private bool _helperRunning;
         private string _activeSessionDirectory = string.Empty;
         private string _activeScenarioDrivePath = string.Empty;
@@ -45,18 +44,11 @@ namespace ScenarioOnDrive.Plugin
 
             try
             {
-                IContextMenuHacker menuHacker = Extensions.GetExtension<IContextMenuHacker>();
-                _openLauncherMenuItem = menuHacker.AddCheckableMenuItem(
-                    "ScenarioOnDrive: ドライブからシナリオを開く...",
-                    OnOpenLauncherClicked,
-                    ContextMenuItemType.Plugins);
-                _resyncMenuItem = menuHacker.AddCheckableMenuItem(
-                    "ScenarioOnDrive: 現在のシナリオを丸ごと再同期...",
-                    OnResyncClicked,
-                    ContextMenuItemType.Plugins);
-
+                // Extensions.GetExtension cannot be called inside an Extension constructor;
+                // wait until BveEX finishes loading all extensions.
+                Extensions.AllExtensionsLoaded += OnAllExtensionsLoaded;
                 BveHacker.ScenarioCreated += OnScenarioCreated;
-                LogInfo("ScenarioOnDrive.Plugin initialized. Is64Bit=" + Environment.Is64BitProcess);
+                LogInfo("ScenarioOnDrive.Plugin initialized (waiting for AllExtensionsLoaded). Is64Bit=" + Environment.Is64BitProcess);
 
                 // Clean up leftover sessions from any previously crashed BVE process in the background.
                 SpawnCleanupWatchdog(ownerPid: 0, sessionDir: string.Empty);
@@ -67,10 +59,32 @@ namespace ScenarioOnDrive.Plugin
             }
         }
 
+        private void OnAllExtensionsLoaded(object sender, EventArgs e)
+        {
+            try
+            {
+                IContextMenuHacker menuHacker = Extensions.GetExtension<IContextMenuHacker>();
+                _openLauncherMenuItem = menuHacker.AddClickableMenuItem(
+                    "ScenarioOnDrive: ドライブからシナリオを開く...",
+                    OnOpenLauncherClicked,
+                    ContextMenuItemType.Plugins);
+                _resyncMenuItem = menuHacker.AddClickableMenuItem(
+                    "ScenarioOnDrive: 現在のシナリオを丸ごと再同期...",
+                    OnResyncClicked,
+                    ContextMenuItemType.Plugins);
+                LogInfo("Context menu items registered.");
+            }
+            catch (Exception ex)
+            {
+                LogError("Failed to register context menu items in OnAllExtensionsLoaded.", ex);
+            }
+        }
+
         public override void Dispose()
         {
             try
             {
+                Extensions.AllExtensionsLoaded -= OnAllExtensionsLoaded;
                 BveHacker.ScenarioCreated -= OnScenarioCreated;
                 if (_openLauncherMenuItem != null) _openLauncherMenuItem.Dispose();
                 if (_resyncMenuItem != null) _resyncMenuItem.Dispose();
@@ -100,16 +114,11 @@ namespace ScenarioOnDrive.Plugin
 
         private void OnOpenLauncherClicked(object sender, EventArgs e)
         {
-            if (_suppressMenuEvent) return;
-            ResetMenuItem(_openLauncherMenuItem);
             LaunchHelper(resyncScenarioPath: null, resyncMode: null);
         }
 
         private void OnResyncClicked(object sender, EventArgs e)
         {
-            if (_suppressMenuEvent) return;
-            ResetMenuItem(_resyncMenuItem);
-
             if (string.IsNullOrEmpty(_activeScenarioDrivePath))
             {
                 ShowMessageBox(
@@ -129,20 +138,6 @@ namespace ScenarioOnDrive.Plugin
             if (dr == DialogResult.Cancel) return;
             string mode = dr == DialogResult.Yes ? "vehicle" : "both";
             LaunchHelper(_activeScenarioDrivePath, mode);
-        }
-
-        private void ResetMenuItem(ToolStripMenuItem item)
-        {
-            if (item == null) return;
-            _suppressMenuEvent = true;
-            try
-            {
-                item.Checked = false;
-            }
-            finally
-            {
-                _suppressMenuEvent = false;
-            }
         }
 
         private void LaunchHelper(string resyncScenarioPath, string resyncMode)
