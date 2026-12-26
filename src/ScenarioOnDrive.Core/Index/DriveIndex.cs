@@ -359,7 +359,7 @@ namespace ScenarioOnDrive.Core.Index
 
         private static readonly string[] KnownNonScenarioPrefixes =
         {
-            "vehicle", "panel", "parameters", "parameter", "notch", "map",
+            "vehicle", "panel", "parameters", "parameter", "notch", "map", "mapd", "train",
             "sound", "sounds", "sounds3d", "sound3d",
             "structure", "structures", "station", "stations",
             "signal", "signals", "beacon", "beacons",
@@ -370,6 +370,11 @@ namespace ScenarioOnDrive.Core.Index
             "はじめに", "初め", "必読", "説明", "取扱", "導入", "注意",
             "更新履歴", "利用規約", "ライセンス", "マニュアル", "クレジット",
             "覚書", "メモ", "編成表"
+        };
+
+        private static readonly string[] KnownNonScenarioSubstrings =
+        {
+            "readme", "read_me", "license", "changelog", "はじめに", "必読"
         };
 
         private static readonly HashSet<string> KnownAssetFolderNames = new HashSet<string>(StringComparer.OrdinalIgnoreCase)
@@ -402,11 +407,28 @@ namespace ScenarioOnDrive.Core.Index
                 .ToList();
         }
 
+        public IList<DriveIndexEntry> FindDirectScenarioCandidates(string folderVirtualPath = "", bool filterKnownNonScenarios = true)
+        {
+            string normalized = (folderVirtualPath ?? string.Empty).Replace('/', '\\').Trim('\\');
+            List<DriveIndexEntry> children;
+            if (!_childrenByFolder.TryGetValue(normalized, out children))
+            {
+                return new List<DriveIndexEntry>();
+            }
+
+            return children
+                .Where(e => !e.IsFolder &&
+                            string.Equals(BvePathNormalizer.GetExtension(e.VirtualPath), ".txt", StringComparison.OrdinalIgnoreCase) &&
+                            (!filterKnownNonScenarios || IsLikelyScenarioCandidate(e.VirtualPath)))
+                .OrderBy(e => e.VirtualPath, StringComparer.OrdinalIgnoreCase)
+                .ToList();
+        }
+
         public static bool IsLikelyScenarioCandidate(string virtualPath)
         {
             string fileName = BvePathNormalizer.GetFileName(virtualPath);
             string baseName = BvePathNormalizer.GetFileNameWithoutExtension(fileName);
-            if (HasNonScenarioPrefix(baseName))
+            if (HasNonScenarioPrefix(baseName) || HasNonScenarioSubstring(baseName))
             {
                 return false;
             }
@@ -428,6 +450,22 @@ namespace ScenarioOnDrive.Core.Index
                 }
             }
             return true;
+        }
+
+        private static bool HasNonScenarioSubstring(string baseName)
+        {
+            if (string.IsNullOrEmpty(baseName))
+            {
+                return true;
+            }
+            for (int i = 0; i < KnownNonScenarioSubstrings.Length; i++)
+            {
+                if (baseName.IndexOf(KnownNonScenarioSubstrings[i], StringComparison.OrdinalIgnoreCase) >= 0)
+                {
+                    return true;
+                }
+            }
+            return false;
         }
 
         private static bool HasNonScenarioPrefix(string baseName)

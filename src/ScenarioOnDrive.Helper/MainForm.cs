@@ -158,12 +158,17 @@ namespace ScenarioOnDrive.Helper
             topBar.Controls.Add(_searchBox);
 
             topBar.Controls.Add(new Label { Text = "表示:", AutoSize = true, Padding = new Padding(8, 5, 2, 0) });
-            _displayModeCombo = new ComboBox { DropDownStyle = ComboBoxStyle.DropDownList, Width = 148 };
-            _displayModeCombo.Items.Add("候補 (高速フィルタ)");
+            _displayModeCombo = new ComboBox { DropDownStyle = ComboBoxStyle.DropDownList, Width = 170 };
+            _displayModeCombo.Items.Add("ルート直下のみ (BVE標準)");
             _displayModeCombo.Items.Add("検証済みシナリオのみ");
+            _displayModeCombo.Items.Add("候補 (サブフォルダ含む)");
             _displayModeCombo.Items.Add("全 .txt 表示");
             _displayModeCombo.SelectedIndex = _headerStore.CountVerifiedScenarios(_index) > 0 ? 1 : 0;
-            _displayModeCombo.SelectedIndexChanged += (s, e) => PopulateScenarioList();
+            _displayModeCombo.SelectedIndexChanged += (s, e) =>
+            {
+                PopulateScenarioList();
+                _statusLabel.Text = $"表示件数: {_scenarioListView.Items.Count:N0} 件 ({_displayModeCombo.SelectedItem})";
+            };
             topBar.Controls.Add(_displayModeCombo);
 
             _verifyHeadersBtn = new Button { Text = "ヘッダー検証", Width = 104, Height = 26 };
@@ -785,6 +790,18 @@ namespace ScenarioOnDrive.Helper
                 MessageBoxIcon.Warning);
         }
 
+        private string GetScenariosBaseFolder()
+        {
+            if (_config.DriveRootMode == DriveRootMode.BveTsParentFolder)
+            {
+                if (_index.FolderExists("Scenarios"))
+                {
+                    return "Scenarios";
+                }
+            }
+            return string.Empty;
+        }
+
         private async Task VerifyScenarioHeadersAsync()
         {
             if (_driveClient == null)
@@ -798,101 +815,84 @@ namespace ScenarioOnDrive.Helper
                 return;
             }
 
-            SetBusy(true, "BveTs Scenario ヘッダーを検索中...");
-            _progressBar.Style = ProgressBarStyle.Marquee;
+            SetBusy(true, "ルート直下の BveTs Scenario ヘッダーを確認中...");
             var stopwatch = System.Diagnostics.Stopwatch.StartNew();
 
             try
             {
-                bool fullTextSucceeded = false;
-                var fullTextTargets = new List<DriveIndexEntry>();
-
-                try
-                {
-                    HashSet<string> hitIds = await _driveClient.FindFileIdsByFullTextAsync("BveTs Scenario", _activeCts.Token);
-                    fullTextSucceeded = true;
-
-                    var seenPaths = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
-                    foreach (DriveIndexEntry entry in _index.AllFiles)
-                    {
-                        if (!string.Equals(ScenarioOnDrive.Core.Paths.BvePathNormalizer.GetExtension(entry.VirtualPath), ".txt", StringComparison.OrdinalIgnoreCase))
-                        {
-                            continue;
-                        }
-                        if (hitIds.Contains(entry.FileId) || hitIds.Contains(entry.EffectiveFileId))
-                        {
-                            if (seenPaths.Add(entry.VirtualPath))
-                            {
-                                fullTextTargets.Add(entry);
-                            }
-                        }
-                    }
-                }
-                catch (OAuthReauthRequiredException)
-                {
-                    throw;
-                }
-                catch (OperationCanceledException)
-                {
-                    throw;
-                }
-                catch (Exception ex)
-                {
-                    _logger.Warn("fullText search failed; falling back to heuristic candidates: " + ex.Message);
-                }
-
-                var uncachedFullText = new List<DriveIndexEntry>();
+                string baseFolder = GetScenariosBaseFolder();
+                IList<DriveIndexEntry> rootTxtFiles = _index.FindDirectScenarioCandidates(baseFolder, filterKnownNonScenarios: false);
+                var uncachedRoot = new List<DriveIndexEntry>();
                 ScenarioHeaderCacheEntry dummy;
-                for (int i = 0; i < fullTextTargets.Count; i++)
+                for (int i = 0; i < rootTxtFiles.Count; i++)
                 {
-                    if (!_headerStore.TryGetValid(fullTextTargets[i], out dummy))
+                    if (!_headerStore.TryGetValid(rootTxtFiles[i], out dummy))
                     {
-                        uncachedFullText.Add(fullTextTargets[i]);
+                        uncachedRoot.Add(rootTxtFiles[i]);
                     }
                 }
 
-                if (uncachedFullText.Count > 0)
+                if (uncachedRoot.Count > 0)
                 {
-                    await VerifyEntriesBatchAsync(uncachedFullText, "高速検索ヒット検証中", stopwatch, _activeCts.Token);
+                    await VerifyEntriesBatchAsync(uncachedRoot, "ルート直下を検証中", stopwatch, _activeCts.Token);
                 }
 
-                int verifiedAfterFast = _headerStore.CountVerifiedScenarios(_index);
-                if (verifiedAfterFast > 0 && _displayModeCombo.SelectedIndex != 1)
+                int verifiedAfterRoot = _headerStore.CountVerifiedScenarios(_index);
+                if (verifiedAfterRoot > 0 && _displayModeCombo.SelectedIndex != 1)
                 {
                     _displayModeCombo.SelectedIndex = 1;
                 }
                 PopulateScenarioList();
                 PopulateDiagnostics(null);
 
-                // Compute heuristic candidates not yet verified (e.g. newly uploaded or Shift-JIS files not yet indexed by Drive fullText).
-                IList<DriveIndexEntry> candidates = _index.FindScenarioCandidates(filterKnownNonScenarios: true);
-                var remaining = new List<DriveIndexEntry>();
-                for (int i = 0; i < candidates.Count; i++)
+                DialogResult searchSubs = MessageBox.Show(
+                    this,
+                    $"ルート直下の検証が完了しました（検証済みシナリオ {verifiedAfterRoot:N0} 件 / 経過 {FormatElapsed(stopwatch.Elapsed)}）。\r\nサブフォルダ内のシナリオも検索しますか？（Google Drive 全文検索を使用）\r\n（通常の BVE 構成なら「いいえ」で完了です）",
+                    "ScenarioOnDrive - ヘッダー検証",
+                    MessageBoxButtons.YesNo,
+                    MessageBoxIcon.Question,
+                    verifiedAfterRoot > 0 ? MessageBoxDefaultButton.Button2 : MessageBoxDefaultButton.Button1);
+
+                if (searchSubs == DialogResult.Yes)
                 {
-                    if (!_headerStore.TryGetValid(candidates[i], out dummy))
+                    _progressBar.Style = ProgressBarStyle.Marquee;
+                    _statusLabel.Text = "サブフォルダ内の BveTs Scenario を高速検索中...";
+
+                    var fullTextTargets = new List<DriveIndexEntry>();
+                    try
                     {
-                        remaining.Add(candidates[i]);
+                        HashSet<string> hitIds = await _driveClient.FindFileIdsByFullTextAsync("BveTs Scenario", _activeCts.Token);
+                        var seenPaths = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+                        foreach (DriveIndexEntry entry in _index.AllFiles)
+                        {
+                            if (!string.Equals(ScenarioOnDrive.Core.Paths.BvePathNormalizer.GetExtension(entry.VirtualPath), ".txt", StringComparison.OrdinalIgnoreCase))
+                            {
+                                continue;
+                            }
+                            if ((hitIds.Contains(entry.FileId) || hitIds.Contains(entry.EffectiveFileId)) &&
+                                seenPaths.Add(entry.VirtualPath) &&
+                                !_headerStore.TryGetValid(entry, out dummy))
+                            {
+                                fullTextTargets.Add(entry);
+                            }
+                        }
                     }
-                }
-
-                if (remaining.Count > 0)
-                {
-                    _progressBar.Style = ProgressBarStyle.Continuous;
-                    string prompt = (!fullTextSucceeded || fullTextTargets.Count == 0)
-                        ? $"高速全文検索で対象が見つかりませんでした。\r\n残りの候補 {remaining.Count:N0} 件の先頭 1.5 KB を個別チェックして BveTs Scenario を抽出しますか？\r\n（途中でキャンセルしても結果は保存されます）"
-                        : $"高速検索分の検証が完了しました（検証済みシナリオ合計 {verifiedAfterFast:N0} 件）。\r\nGoogle Drive の全文検索に未反映のファイル等を確認するため、残りの候補 {remaining.Count:N0} 件も個別チェックしますか？\r\n（通常は「いいえ」でそのまま遊べます）";
-
-                    DialogResult dr = MessageBox.Show(
-                        this,
-                        prompt,
-                        "ScenarioOnDrive - ヘッダー検証",
-                        MessageBoxButtons.YesNo,
-                        MessageBoxIcon.Question,
-                        (!fullTextSucceeded || fullTextTargets.Count == 0) ? MessageBoxDefaultButton.Button1 : MessageBoxDefaultButton.Button2);
-
-                    if (dr == DialogResult.Yes)
+                    catch (OAuthReauthRequiredException)
                     {
-                        await VerifyEntriesBatchAsync(remaining, "残り候補を検証中", stopwatch, _activeCts.Token);
+                        throw;
+                    }
+                    catch (OperationCanceledException)
+                    {
+                        throw;
+                    }
+                    catch (Exception ex)
+                    {
+                        _logger.Warn("fullText search failed: " + ex.Message);
+                    }
+
+                    if (fullTextTargets.Count > 0)
+                    {
+                        await VerifyEntriesBatchAsync(fullTextTargets, "サブフォルダ検索ヒット検証中", stopwatch, _activeCts.Token);
                     }
                 }
 
@@ -1062,15 +1062,34 @@ namespace ScenarioOnDrive.Helper
                 }
 
                 IList<DriveIndexEntry> sourceEntries;
-                if (mode == 1)
+                if (mode == 0)
+                {
+                    IList<DriveIndexEntry> rootTxt = _index.FindDirectScenarioCandidates(GetScenariosBaseFolder(), filterKnownNonScenarios: false);
+                    var filtered = new List<DriveIndexEntry>(rootTxt.Count);
+                    for (int i = 0; i < rootTxt.Count; i++)
+                    {
+                        DriveIndexEntry e = rootTxt[i];
+                        ScenarioHeaderCacheEntry cached;
+                        if (_headerStore.TryGetValid(e, out cached))
+                        {
+                            if (cached.IsScenario)
+                            {
+                                filtered.Add(e);
+                            }
+                            continue;
+                        }
+                        if (DriveIndex.IsLikelyScenarioCandidate(e.VirtualPath))
+                        {
+                            filtered.Add(e);
+                        }
+                    }
+                    sourceEntries = filtered;
+                }
+                else if (mode == 1)
                 {
                     sourceEntries = _headerStore.GetVerifiedScenarios(_index);
                 }
                 else if (mode == 2)
-                {
-                    sourceEntries = _index.FindScenarioCandidates(filterKnownNonScenarios: false);
-                }
-                else
                 {
                     IList<DriveIndexEntry> allTxt = _index.FindScenarioCandidates(filterKnownNonScenarios: false);
                     var filtered = new List<DriveIndexEntry>();
@@ -1092,6 +1111,10 @@ namespace ScenarioOnDrive.Helper
                         }
                     }
                     sourceEntries = filtered;
+                }
+                else
+                {
+                    sourceEntries = _index.FindScenarioCandidates(filterKnownNonScenarios: false);
                 }
 
                 var items = new List<ListViewItem>(sourceEntries.Count);

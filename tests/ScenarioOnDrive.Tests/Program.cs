@@ -1031,6 +1031,9 @@ namespace ScenarioOnDrive.Tests
                 @"shallowf\225\connect\vehicle5000_8.txt",
                 @"shallowf\225\connect\vehicle_12.txt",
                 @"shallowf\225\iz_hanwa\panel5000_122H.txt",
+                @"!_ReadMe_KBARIMA_Night_!.txt",
+                @"11P\Tobu-Noda\mapd_elec_TD24-TD17.txt",
+                @"11P\Tobu-Noda\train1_exptd24.txt",
                 @"Chuo\map_rapid.txt",
                 @"Chuo\manuals\guide.txt",
                 @"Chuo\はじめに.txt"
@@ -1042,6 +1045,7 @@ namespace ScenarioOnDrive.Tests
 
             string[] kept =
             {
+                @"(ume)JR神戸線_快速_765T.txt",
                 @"Chuo\Rapid_221.txt",
                 @"Maple\Maple.txt",
                 @"Route\Special.txt",
@@ -1051,6 +1055,24 @@ namespace ScenarioOnDrive.Tests
             {
                 AssertTrue(DriveIndex.IsLikelyScenarioCandidate(path), "Should keep scenario candidate: " + path);
             }
+
+            var rootIdx = new DriveIndex(new DriveIndexData
+            {
+                RootFolderId = "root",
+                Entries = new List<DriveIndexEntry>
+                {
+                    new DriveIndexEntry { FileId = "r1", VirtualPath = @"(ume)JR神戸線_快速_765T.txt", Name = "(ume)JR神戸線_快速_765T.txt" },
+                    new DriveIndexEntry { FileId = "r2", VirtualPath = @"!_ReadMe_KBARIMA_Night_!.txt", Name = "!_ReadMe_KBARIMA_Night_!.txt" },
+                    new DriveIndexEntry { FileId = "s1", VirtualPath = @"11P\Tobu-Noda\SomeFile.txt", Name = "SomeFile.txt" },
+                    new DriveIndexEntry { FileId = "p1", VirtualPath = @"Scenarios\Chuo.txt", Name = "Chuo.txt" }
+                }
+            });
+            IList<DriveIndexEntry> directRoot = rootIdx.FindDirectScenarioCandidates("", filterKnownNonScenarios: true);
+            AssertEqual(1, directRoot.Count, "Root-only mode keeps only root scenario candidate");
+            AssertEqual(@"(ume)JR神戸線_快速_765T.txt", directRoot[0].VirtualPath, "Root-only kept exact scenario");
+            IList<DriveIndexEntry> directScenarios = rootIdx.FindDirectScenarioCandidates("Scenarios", filterKnownNonScenarios: true);
+            AssertEqual(1, directScenarios.Count, "Scenarios subfolder direct lookup works");
+            AssertEqual(@"Scenarios\Chuo.txt", directScenarios[0].VirtualPath, "Scenarios direct lookup matched");
 
             // Header inspection: Shift-JIS, truncated UTF-8 BOM, prose mentioning BveTs Scenario, Vehicle header, empty
             Encoding sjis = Encoding.GetEncoding(932);
