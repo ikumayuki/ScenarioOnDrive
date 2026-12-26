@@ -706,6 +706,8 @@ namespace ScenarioOnDrive.Helper
             }
 
             SetBusy(true, "依存関係を解析中: " + entry.VirtualPath);
+            _progressBar.Style = ProgressBarStyle.Marquee;
+            var resolveSw = System.Diagnostics.Stopwatch.StartNew();
             string sessionDir = null;
 
             try
@@ -727,14 +729,28 @@ namespace ScenarioOnDrive.Helper
                     _logger,
                     NativeZoneIdentifier.RemoveZoneIdentifier);
 
+                var resolveProgress = new Progress<DependencyResolveProgress>(p =>
+                {
+                    if (p.DiscoveredReads > 0)
+                    {
+                        _progressBar.Style = ProgressBarStyle.Continuous;
+                        _progressBar.Value = Math.Min(100, p.CompletedReads * 100 / p.DiscoveredReads);
+                    }
+                    string elapsed = FormatElapsed(resolveSw.Elapsed);
+                    _statusLabel.Text = $"依存関係を解析中 ({p.CompletedReads:N0}/{p.DiscoveredReads:N0} 件・必要候補 {p.PlannedFiles:N0}・経過 {elapsed}): {p.CurrentFile}";
+                });
+
                 ScenarioSyncPlan plan = await orchestrator.PlanAsync(
                     entry,
                     sessionDir,
                     _args.Is64BitTarget,
                     forceWholeVehicle,
                     forceWholeRoute,
-                    _activeCts.Token);
+                    _activeCts.Token,
+                    resolveProgress);
 
+                _progressBar.Style = ProgressBarStyle.Continuous;
+                _progressBar.Value = 0;
                 PopulateDiagnostics(plan);
 
                 if (!plan.HasSufficientDiskSpace)
@@ -1641,6 +1657,11 @@ namespace ScenarioOnDrive.Helper
             _syncVehicleBtn.Enabled = !busy;
             _syncRouteBtn.Enabled = !busy;
             _cancelBtn.Enabled = busy;
+            if (!busy && _progressBar != null)
+            {
+                _progressBar.Style = ProgressBarStyle.Continuous;
+                _progressBar.Value = 0;
+            }
             _statusLabel.Text = status ?? string.Empty;
         }
 

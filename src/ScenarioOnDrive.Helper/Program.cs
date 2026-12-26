@@ -15,6 +15,10 @@ namespace ScenarioOnDrive.Helper
         [STAThread]
         private static int Main(string[] rawArgs)
         {
+            // .NET Framework 4.8 defaults DefaultConnectionLimit to 2 per host, which throttles parallel Drive API requests.
+            System.Net.ServicePointManager.DefaultConnectionLimit = 32;
+            System.Net.ServicePointManager.Expect100Continue = false;
+
             HelperCommandArgs args = HelperCommandArgs.Parse(rawArgs);
 
             if (args.IsCleanupWatchdog)

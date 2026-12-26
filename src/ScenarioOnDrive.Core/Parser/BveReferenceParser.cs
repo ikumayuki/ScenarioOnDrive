@@ -483,18 +483,101 @@ namespace ScenarioOnDrive.Core.Parser
             }
 
             result.IsBinary = true;
-            // Best-effort token scan for uncompressed binary .x files (compressed bzip/tzip will trigger folder fallback).
-            string asciiView = Encoding.GetEncoding("ISO-8859-1").GetString(bytes);
+            // Fast linear scan for uncompressed binary .x files (avoids ISO-8859-1 string copy and regex overhead on large models).
+            result.TexturePaths.AddRange(ScanBinaryXTextureNames(bytes));
+            return result;
+        }
+
+        private static readonly string[] BinaryTextureExts =
+        {
+            ".png", ".bmp", ".jpg", ".jpeg", ".dds", ".tga", ".gif", ".tif", ".tiff"
+        };
+
+        private static List<string> ScanBinaryXTextureNames(byte[] bytes)
+        {
+            var results = new List<string>();
             var seen = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
-            foreach (Match m in BinaryTextureScanRegex.Matches(asciiView))
+            int len = bytes.Length;
+
+            for (int i = 1; i < len - 3; i++)
             {
-                string tex = m.Value.Trim();
-                if (!string.IsNullOrEmpty(tex) && seen.Add(tex))
+                if (bytes[i] != (byte)'.')
                 {
-                    result.TexturePaths.Add(tex);
+                    continue;
+                }
+
+                string matchedExt = MatchBinaryTextureExt(bytes, i);
+                if (matchedExt == null)
+                {
+                    continue;
+                }
+
+                int start = i;
+                int minStart = Math.Max(0, i - 200);
+                while (start > minStart && IsBinaryPathByte(bytes[start - 1]))
+                {
+                    start--;
+                }
+
+                if (start < i)
+                {
+                    string stem = Encoding.ASCII.GetString(bytes, start, i - start).Trim();
+                    if (stem.Length > 0)
+                    {
+                        string tex = stem + matchedExt;
+                        if (seen.Add(tex))
+                        {
+                            results.Add(tex);
+                        }
+                    }
+                }
+
+                i += matchedExt.Length - 1;
+            }
+
+            return results;
+        }
+
+        private static string MatchBinaryTextureExt(byte[] bytes, int dotIndex)
+        {
+            int remaining = bytes.Length - dotIndex;
+            for (int e = 0; e < BinaryTextureExts.Length; e++)
+            {
+                string ext = BinaryTextureExts[e];
+                if (remaining < ext.Length)
+                {
+                    continue;
+                }
+                bool match = true;
+                for (int k = 1; k < ext.Length; k++)
+                {
+                    byte b = bytes[dotIndex + k];
+                    if (b >= (byte)'A' && b <= (byte)'Z') b = (byte)(b + 32);
+                    if (b != (byte)ext[k])
+                    {
+                        match = false;
+                        break;
+                    }
+                }
+                if (match)
+                {
+                    int after = dotIndex + ext.Length;
+                    if (after < bytes.Length && IsBinaryPathByte(bytes[after]))
+                    {
+                        continue;
+                    }
+                    return ext;
                 }
             }
-            return result;
+            return null;
+        }
+
+        private static bool IsBinaryPathByte(byte b)
+        {
+            return (b >= (byte)'A' && b <= (byte)'Z') ||
+                   (b >= (byte)'a' && b <= (byte)'z') ||
+                   (b >= (byte)'0' && b <= (byte)'9') ||
+                   b == (byte)'_' || b == (byte)'-' || b == (byte)'.' || b == (byte)'/' || b == (byte)'\\';
         }
 
         public static IList<string> ParseCsvOrB3dModel(string text)

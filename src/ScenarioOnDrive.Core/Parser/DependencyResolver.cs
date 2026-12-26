@@ -36,12 +36,23 @@ namespace ScenarioOnDrive.Core.Parser
         public long TotalPlannedBytes => PlannedFiles.Sum(f => Math.Max(0L, f.Size));
     }
 
+    public sealed class DependencyResolveProgress
+    {
+        public int CompletedReads { get; set; }
+        public int DiscoveredReads { get; set; }
+        public int PlannedFiles { get; set; }
+        public string CurrentFile { get; set; } = string.Empty;
+    }
+
     public sealed class DependencyResolverOptions
     {
         public bool Is64BitTarget { get; set; } = true;
         public bool DownloadBothPluginArchitectures { get; set; } = false;
         public int MaxAutoSyncFolderFiles { get; set; } = 500;
         public long MaxAutoSyncFolderBytes { get; set; } = 256L * 1024 * 1024;
+        public int MaxConcurrentReads { get; set; } = 12;
+        public long MaxPrefetchCacheBytes { get; set; } = 128L * 1024 * 1024;
+        public long MaxSinglePrefetchBytes { get; set; } = 4L * 1024 * 1024;
         public bool ForceWholeVehicleFolders { get; set; } = false;
         public bool ForceWholeRouteFolder { get; set; } = false;
         public int MaxParseDepth { get; set; } = 32;
@@ -49,7 +60,7 @@ namespace ScenarioOnDrive.Core.Parser
 
     /// <summary>
     /// Walks the BVE5/6 dependency graph starting from a Scenario entry in DriveIndex,
-    /// fetching only text/XML/model header files needed to build the exact download manifest.
+    /// fetching text/XML/model files in parallel batches to build the exact download manifest.
     /// Applies plugin folder guards, RichLoad conventions, and persisted learned rules.
     /// </summary>
     public sealed class DependencyResolver
@@ -76,10 +87,32 @@ namespace ScenarioOnDrive.Core.Parser
             _ruleStore = ruleStore;
         }
 
+        private sealed class ResolveState
+        {
+            public readonly object Sync = new object();
+            public int DiscoveredReads;
+            public int CompletedReads;
+            public long TotalCachedBytes;
+            public int PlannedCountSnapshot;
+            public IProgress<DependencyResolveProgress> Progress;
+            public DependencyResolverOptions Options;
+            public int MaxConcurrency;
+        }
+
+        private sealed class ModelParseOutcome
+        {
+            public DriveIndexEntry Entry;
+            public bool IsBinary;
+            public bool Failed;
+            public string ErrorMessage;
+            public List<string> Textures = new List<string>();
+        }
+
         public async Task<DependencyResolutionResult> ResolveAsync(
             DriveIndexEntry scenarioEntry,
             DependencyResolverOptions options,
-            CancellationToken cancellationToken = default(CancellationToken))
+            CancellationToken cancellationToken = default(CancellationToken),
+            IProgress<DependencyResolveProgress> progress = null)
         {
             if (scenarioEntry == null) throw new ArgumentNullException(nameof(scenarioEntry));
             options = options ?? new DependencyResolverOptions();
@@ -87,6 +120,13 @@ namespace ScenarioOnDrive.Core.Parser
             var result = new DependencyResolutionResult
             {
                 ScenarioEntry = scenarioEntry
+            };
+
+            var state = new ResolveState
+            {
+                Progress = progress,
+                Options = options,
+                MaxConcurrency = Math.Max(1, Math.Min(16, options.MaxConcurrentReads))
             };
 
             var plannedByPath = new Dictionary<string, DriveIndexEntry>(StringComparer.OrdinalIgnoreCase);
@@ -108,12 +148,14 @@ namespace ScenarioOnDrive.Core.Parser
                     // Keep the referencing virtualPath so local relative paths remain exact,
                     // while downloading from the resolved target's EffectiveFileId.
                     plannedByPath[entry.VirtualPath] = CreateEffectiveCopy(entry, resolved);
+                    Volatile.Write(ref state.PlannedCountSnapshot, plannedByPath.Count);
                 }
             };
 
             addFile(scenarioEntry);
 
-            byte[] scenarioBytes = await ReadAndCacheAsync(scenarioEntry, result, cancellationToken).ConfigureAwait(false);
+            Interlocked.Increment(ref state.DiscoveredReads);
+            byte[] scenarioBytes = await ReadAndCacheAsync(scenarioEntry, result, state, cancellationToken).ConfigureAwait(false);
             ParsedScenarioFile scenario = BveReferenceParser.ParseScenario(BveEncodingDetector.Decode(scenarioBytes).Text);
             result.ScenarioTitle = !string.IsNullOrWhiteSpace(scenario.Title)
                 ? scenario.Title
@@ -125,39 +167,57 @@ namespace ScenarioOnDrive.Core.Parser
                 TryAddRelative(scenarioEntry.VirtualPath, img, "Scenario.Image", addFile, result);
             }
 
-            // Route maps
+            // Resolve top-level Route and Vehicle targets and prefetch them together in parallel.
+            var routeEntries = new List<DriveIndexEntry>();
             foreach (string routeRel in scenario.Routes)
             {
                 DriveIndexEntry mapEntry;
                 if (TryResolveEntry(scenarioEntry.VirtualPath, routeRel, "Scenario.Route", result, out mapEntry))
                 {
-                    if (string.IsNullOrEmpty(result.RouteFolderPath))
-                    {
-                        result.RouteFolderPath = BvePathNormalizer.GetDirectoryName(mapEntry.VirtualPath);
-                    }
-                    await ProcessMapAsync(mapEntry, 0, options, result, addFile, parsedFiles, syncedPluginFolders, cancellationToken).ConfigureAwait(false);
+                    routeEntries.Add(mapEntry);
                 }
             }
 
-            // Vehicles
+            var vehicleEntries = new List<DriveIndexEntry>();
             foreach (string vehRel in scenario.Vehicles)
             {
                 DriveIndexEntry vehEntry;
                 if (TryResolveEntry(scenarioEntry.VirtualPath, vehRel, "Scenario.Vehicle", result, out vehEntry))
                 {
-                    string vehDir = BvePathNormalizer.GetDirectoryName(vehEntry.VirtualPath);
-                    if (!string.IsNullOrEmpty(vehDir))
-                    {
-                        vehicleFolders.Add(vehDir);
-                    }
-                    await ProcessVehicleAsync(vehEntry, options, result, addFile, parsedFiles, syncedPluginFolders, cancellationToken).ConfigureAwait(false);
+                    vehicleEntries.Add(vehEntry);
                 }
+            }
+
+            var topBatch = new List<DriveIndexEntry>(routeEntries.Count + vehicleEntries.Count);
+            topBatch.AddRange(routeEntries);
+            topBatch.AddRange(vehicleEntries);
+            await PrefetchBatchAsync(topBatch, result, state, cancellationToken).ConfigureAwait(false);
+
+            // Route maps
+            foreach (DriveIndexEntry mapEntry in routeEntries)
+            {
+                if (string.IsNullOrEmpty(result.RouteFolderPath))
+                {
+                    result.RouteFolderPath = BvePathNormalizer.GetDirectoryName(mapEntry.VirtualPath);
+                }
+                await ProcessMapAsync(mapEntry, 0, options, result, state, addFile, parsedFiles, syncedPluginFolders, cancellationToken).ConfigureAwait(false);
+            }
+
+            // Vehicles
+            foreach (DriveIndexEntry vehEntry in vehicleEntries)
+            {
+                string vehDir = BvePathNormalizer.GetDirectoryName(vehEntry.VirtualPath);
+                if (!string.IsNullOrEmpty(vehDir))
+                {
+                    vehicleFolders.Add(vehDir);
+                }
+                await ProcessVehicleAsync(vehEntry, options, result, state, addFile, parsedFiles, syncedPluginFolders, cancellationToken).ConfigureAwait(false);
             }
 
             result.VehicleFolderPaths = vehicleFolders.OrderBy(x => x, StringComparer.OrdinalIgnoreCase).ToList();
 
             // RichLoad convention: Scenarios\BveEx.RichLoad\<ScenarioNameWithoutExt>.xml
-            await ProcessRichLoadConventionAsync(scenarioEntry, result, addFile, parsedFiles, cancellationToken).ConfigureAwait(false);
+            await ProcessRichLoadConventionAsync(scenarioEntry, result, state, addFile, parsedFiles, cancellationToken).ConfigureAwait(false);
 
             // Learned override rules (persisted even when real-file cache is deleted every play)
             if (_ruleStore != null)
@@ -227,6 +287,7 @@ namespace ScenarioOnDrive.Core.Parser
             int depth,
             DependencyResolverOptions options,
             DependencyResolutionResult result,
+            ResolveState state,
             Action<DriveIndexEntry> addFile,
             HashSet<string> parsedFiles,
             HashSet<string> syncedPluginFolders,
@@ -238,9 +299,12 @@ namespace ScenarioOnDrive.Core.Parser
             }
             addFile(mapEntry);
 
-            byte[] bytes = await ReadAndCacheAsync(mapEntry, result, cancellationToken).ConfigureAwait(false);
+            byte[] bytes = await ReadAndCacheAsync(mapEntry, result, state, cancellationToken).ConfigureAwait(false);
             string text = BveEncodingDetector.Decode(bytes).Text;
             IList<ParsedReference> refs = BveReferenceParser.ParseMap(text);
+
+            var resolvedRefs = new List<Tuple<string, DriveIndexEntry>>();
+            var toPrefetch = new List<DriveIndexEntry>();
 
             foreach (ParsedReference r in refs)
             {
@@ -262,29 +326,61 @@ namespace ScenarioOnDrive.Core.Parser
                 }
 
                 string kindLower = r.Kind.ToLowerInvariant();
+                resolvedRefs.Add(Tuple.Create(kindLower, target));
+
+                if (!parsedFiles.Contains(target.VirtualPath))
+                {
+                    if (kindLower == "include" ||
+                        kindLower == "structure.load" ||
+                        kindLower == "sound.load" ||
+                        kindLower == "sound3d.load" ||
+                        kindLower.EndsWith("mapplugin.load"))
+                    {
+                        toPrefetch.Add(target);
+                    }
+                    else if (kindLower == "train.add" || kindLower == "train.load")
+                    {
+                        string ext = BvePathNormalizer.GetExtension(target.VirtualPath);
+                        if (ext == ".txt" || ext == ".csv")
+                        {
+                            toPrefetch.Add(target);
+                        }
+                    }
+                }
+            }
+
+            if (toPrefetch.Count > 0)
+            {
+                await PrefetchBatchAsync(toPrefetch, result, state, cancellationToken).ConfigureAwait(false);
+            }
+
+            foreach (Tuple<string, DriveIndexEntry> item in resolvedRefs)
+            {
+                string kindLower = item.Item1;
+                DriveIndexEntry target = item.Item2;
                 if (kindLower == "include")
                 {
-                    await ProcessMapAsync(target, depth + 1, options, result, addFile, parsedFiles, syncedPluginFolders, cancellationToken).ConfigureAwait(false);
+                    await ProcessMapAsync(target, depth + 1, options, result, state, addFile, parsedFiles, syncedPluginFolders, cancellationToken).ConfigureAwait(false);
                 }
                 else if (kindLower == "structure.load")
                 {
-                    await ProcessStructureListAsync(target, options, result, addFile, parsedFiles, cancellationToken).ConfigureAwait(false);
+                    await ProcessStructureListAsync(target, result, state, addFile, parsedFiles, cancellationToken).ConfigureAwait(false);
                 }
                 else if (kindLower == "sound.load" || kindLower == "sound3d.load")
                 {
-                    await ProcessSoundListAsync(target, result, addFile, parsedFiles, cancellationToken).ConfigureAwait(false);
+                    await ProcessSoundListAsync(target, result, state, addFile, parsedFiles, cancellationToken).ConfigureAwait(false);
                 }
                 else if (kindLower == "train.add" || kindLower == "train.load")
                 {
-                    await ProcessOtherTrainAsync(target, options, result, addFile, parsedFiles, cancellationToken).ConfigureAwait(false);
+                    await ProcessOtherTrainAsync(target, result, state, addFile, parsedFiles, cancellationToken).ConfigureAwait(false);
                 }
                 else if (kindLower.EndsWith("mapplugin.load"))
                 {
-                    await ProcessPluginXmlAsync(target, options, result, addFile, parsedFiles, syncedPluginFolders, cancellationToken).ConfigureAwait(false);
+                    await ProcessPluginXmlAsync(target, options, result, state, addFile, parsedFiles, syncedPluginFolders, cancellationToken).ConfigureAwait(false);
                 }
                 else if (kindLower.EndsWith("mapplugin.loadassembly"))
                 {
-                    await ProcessPluginDllAsync(target, options, result, addFile, parsedFiles, syncedPluginFolders, cancellationToken).ConfigureAwait(false);
+                    await ProcessPluginDllAsync(target, options, result, state, addFile, parsedFiles, syncedPluginFolders, cancellationToken).ConfigureAwait(false);
                 }
                 else
                 {
@@ -296,8 +392,8 @@ namespace ScenarioOnDrive.Core.Parser
 
         private async Task ProcessStructureListAsync(
             DriveIndexEntry listEntry,
-            DependencyResolverOptions options,
             DependencyResolutionResult result,
+            ResolveState state,
             Action<DriveIndexEntry> addFile,
             HashSet<string> parsedFiles,
             CancellationToken cancellationToken)
@@ -305,9 +401,10 @@ namespace ScenarioOnDrive.Core.Parser
             if (!parsedFiles.Add(listEntry.VirtualPath)) return;
             addFile(listEntry);
 
-            byte[] bytes = await ReadAndCacheAsync(listEntry, result, cancellationToken).ConfigureAwait(false);
+            byte[] bytes = await ReadAndCacheAsync(listEntry, result, state, cancellationToken).ConfigureAwait(false);
             IList<string> modelPaths = BveReferenceParser.ParseKeyPathList(BveEncodingDetector.Decode(bytes).Text);
 
+            var modelsToParse = new List<DriveIndexEntry>();
             foreach (string rel in modelPaths)
             {
                 DriveIndexEntry modelEntry;
@@ -315,49 +412,29 @@ namespace ScenarioOnDrive.Core.Parser
                 {
                     continue;
                 }
-                await ProcessModelFileAsync(modelEntry, options, result, addFile, parsedFiles, cancellationToken).ConfigureAwait(false);
-            }
-        }
-
-        private async Task ProcessModelFileAsync(
-            DriveIndexEntry modelEntry,
-            DependencyResolverOptions options,
-            DependencyResolutionResult result,
-            Action<DriveIndexEntry> addFile,
-            HashSet<string> parsedFiles,
-            CancellationToken cancellationToken)
-        {
-            if (!parsedFiles.Add(modelEntry.VirtualPath)) return;
-            addFile(modelEntry);
-
-            string ext = BvePathNormalizer.GetExtension(modelEntry.VirtualPath);
-            if (ext == ".x")
-            {
-                byte[] bytes = await ReadAndCacheAsync(modelEntry, result, cancellationToken).ConfigureAwait(false);
-                ParsedXModelResult xResult = BveReferenceParser.ParseXModel(bytes);
-                foreach (string tex in xResult.TexturePaths)
+                if (!parsedFiles.Add(modelEntry.VirtualPath))
                 {
-                    TryAddRelative(modelEntry.VirtualPath, tex, "Model.X.Texture", addFile, result);
+                    continue;
                 }
-                if (xResult.IsBinary && xResult.TexturePaths.Count == 0)
+                addFile(modelEntry);
+
+                string ext = BvePathNormalizer.GetExtension(modelEntry.VirtualPath);
+                if (ext == ".x" || ext == ".csv" || ext == ".b3d")
                 {
-                    result.Warnings.Add($"Binary .x model had no extractable texture names (consider whole route sync if textures are missing): {modelEntry.VirtualPath}");
+                    modelsToParse.Add(modelEntry);
                 }
             }
-            else if (ext == ".csv" || ext == ".b3d")
+
+            if (modelsToParse.Count > 0)
             {
-                byte[] bytes = await ReadAndCacheAsync(modelEntry, result, cancellationToken).ConfigureAwait(false);
-                IList<string> textures = BveReferenceParser.ParseCsvOrB3dModel(BveEncodingDetector.Decode(bytes).Text);
-                foreach (string tex in textures)
-                {
-                    TryAddRelative(modelEntry.VirtualPath, tex, "Model.Texture", addFile, result);
-                }
+                await ProcessModelsParallelAsync(modelsToParse, result, state, addFile, cancellationToken).ConfigureAwait(false);
             }
         }
 
         private async Task ProcessSoundListAsync(
             DriveIndexEntry listEntry,
             DependencyResolutionResult result,
+            ResolveState state,
             Action<DriveIndexEntry> addFile,
             HashSet<string> parsedFiles,
             CancellationToken cancellationToken)
@@ -365,7 +442,7 @@ namespace ScenarioOnDrive.Core.Parser
             if (!parsedFiles.Add(listEntry.VirtualPath)) return;
             addFile(listEntry);
 
-            byte[] bytes = await ReadAndCacheAsync(listEntry, result, cancellationToken).ConfigureAwait(false);
+            byte[] bytes = await ReadAndCacheAsync(listEntry, result, state, cancellationToken).ConfigureAwait(false);
             foreach (string rel in BveReferenceParser.ParseKeyPathList(BveEncodingDetector.Decode(bytes).Text))
             {
                 TryAddRelative(listEntry.VirtualPath, rel, "SoundList", addFile, result);
@@ -374,8 +451,8 @@ namespace ScenarioOnDrive.Core.Parser
 
         private async Task ProcessOtherTrainAsync(
             DriveIndexEntry trainEntry,
-            DependencyResolverOptions options,
             DependencyResolutionResult result,
+            ResolveState state,
             Action<DriveIndexEntry> addFile,
             HashSet<string> parsedFiles,
             CancellationToken cancellationToken)
@@ -384,31 +461,42 @@ namespace ScenarioOnDrive.Core.Parser
             addFile(trainEntry);
 
             string ext = BvePathNormalizer.GetExtension(trainEntry.VirtualPath);
-            if (ext == ".txt" || ext == ".csv")
+            if (ext != ".txt" && ext != ".csv")
             {
-                byte[] bytes = await ReadAndCacheAsync(trainEntry, result, cancellationToken).ConfigureAwait(false);
-                string text = BveEncodingDetector.Decode(bytes).Text;
-                if (text.TrimStart().StartsWith("BveTs Train", StringComparison.OrdinalIgnoreCase))
+                return;
+            }
+
+            byte[] bytes = await ReadAndCacheAsync(trainEntry, result, state, cancellationToken).ConfigureAwait(false);
+            string text = BveEncodingDetector.Decode(bytes).Text;
+            if (text.TrimStart().StartsWith("BveTs Train", StringComparison.OrdinalIgnoreCase))
+            {
+                // BveTs Train files reference Structure/Sound3D keys already loaded by Map.txt.
+                return;
+            }
+
+            var modelsToParse = new List<DriveIndexEntry>();
+            foreach (string lineRef in BveReferenceParser.ParseKeyPathList(text))
+            {
+                string refExt = BvePathNormalizer.GetExtension(lineRef);
+                if (refExt == ".x" || refExt == ".csv" || refExt == ".b3d")
                 {
-                    // BveTs Train files reference Structure/Sound3D keys already loaded by Map.txt.
-                    return;
+                    DriveIndexEntry modelEntry;
+                    if (TryResolveEntry(trainEntry.VirtualPath, lineRef, "Train.Model", result, out modelEntry) &&
+                        parsedFiles.Add(modelEntry.VirtualPath))
+                    {
+                        addFile(modelEntry);
+                        modelsToParse.Add(modelEntry);
+                    }
                 }
-                foreach (string lineRef in BveReferenceParser.ParseKeyPathList(text))
+                else if (!string.IsNullOrEmpty(refExt))
                 {
-                    string refExt = BvePathNormalizer.GetExtension(lineRef);
-                    if (refExt == ".x" || refExt == ".csv" || refExt == ".b3d")
-                    {
-                        DriveIndexEntry modelEntry;
-                        if (TryResolveEntry(trainEntry.VirtualPath, lineRef, "Train.Model", result, out modelEntry))
-                        {
-                            await ProcessModelFileAsync(modelEntry, options, result, addFile, parsedFiles, cancellationToken).ConfigureAwait(false);
-                        }
-                    }
-                    else if (!string.IsNullOrEmpty(refExt))
-                    {
-                        TryAddRelative(trainEntry.VirtualPath, lineRef, "Train.Asset", addFile, result);
-                    }
+                    TryAddRelative(trainEntry.VirtualPath, lineRef, "Train.Asset", addFile, result);
                 }
+            }
+
+            if (modelsToParse.Count > 0)
+            {
+                await ProcessModelsParallelAsync(modelsToParse, result, state, addFile, cancellationToken).ConfigureAwait(false);
             }
         }
 
@@ -416,6 +504,7 @@ namespace ScenarioOnDrive.Core.Parser
             DriveIndexEntry vehEntry,
             DependencyResolverOptions options,
             DependencyResolutionResult result,
+            ResolveState state,
             Action<DriveIndexEntry> addFile,
             HashSet<string> parsedFiles,
             HashSet<string> syncedPluginFolders,
@@ -424,7 +513,7 @@ namespace ScenarioOnDrive.Core.Parser
             if (!parsedFiles.Add(vehEntry.VirtualPath)) return;
             addFile(vehEntry);
 
-            byte[] bytes = await ReadAndCacheAsync(vehEntry, result, cancellationToken).ConfigureAwait(false);
+            byte[] bytes = await ReadAndCacheAsync(vehEntry, result, state, cancellationToken).ConfigureAwait(false);
             ParsedVehicleFile veh = BveReferenceParser.ParseVehicle(BveEncodingDetector.Decode(bytes).Text);
 
             foreach (string rel in veh.PerformanceCurves)
@@ -432,22 +521,60 @@ namespace ScenarioOnDrive.Core.Parser
             foreach (string rel in veh.Parameters)
                 TryAddRelative(vehEntry.VirtualPath, rel, "Vehicle.Parameters", addFile, result);
 
+            var panelEntries = new List<DriveIndexEntry>();
             foreach (string rel in veh.Panels)
             {
                 DriveIndexEntry panelEntry;
                 if (TryResolveEntry(vehEntry.VirtualPath, rel, "Vehicle.Panel", result, out panelEntry))
                 {
-                    await ProcessPanelAsync(panelEntry, result, addFile, parsedFiles, cancellationToken).ConfigureAwait(false);
+                    panelEntries.Add(panelEntry);
                 }
             }
 
+            var soundEntries = new List<DriveIndexEntry>();
             foreach (string rel in veh.Sounds)
             {
                 DriveIndexEntry soundEntry;
                 if (TryResolveEntry(vehEntry.VirtualPath, rel, "Vehicle.Sound", result, out soundEntry))
                 {
-                    await ProcessVehicleSoundAsync(soundEntry, result, addFile, parsedFiles, cancellationToken).ConfigureAwait(false);
+                    soundEntries.Add(soundEntry);
                 }
+            }
+
+            string vehDir = BvePathNormalizer.GetDirectoryName(vehEntry.VirtualPath);
+            string[] xmlCandidates =
+            {
+                BvePathNormalizer.Combine(vehDir, "VehiclePluginUsing.xml"),
+                BvePathNormalizer.Combine(vehDir, "BveExPlugins\\VehiclePluginUsing.xml"),
+                BvePathNormalizer.Combine(vehDir, "AtsExPlugins\\VehiclePluginUsing.xml")
+            };
+            var xmlEntries = new List<DriveIndexEntry>();
+            foreach (string candidate in xmlCandidates)
+            {
+                DriveIndexEntry xmlEntry;
+                if (_index.TryGetByPath(candidate, out xmlEntry) && !xmlEntry.IsFolder)
+                {
+                    xmlEntries.Add(xmlEntry);
+                }
+            }
+
+            var vehBatch = new List<DriveIndexEntry>(panelEntries.Count + soundEntries.Count + xmlEntries.Count);
+            vehBatch.AddRange(panelEntries);
+            vehBatch.AddRange(soundEntries);
+            vehBatch.AddRange(xmlEntries);
+            if (vehBatch.Count > 0)
+            {
+                await PrefetchBatchAsync(vehBatch, result, state, cancellationToken).ConfigureAwait(false);
+            }
+
+            foreach (DriveIndexEntry panelEntry in panelEntries)
+            {
+                await ProcessPanelAsync(panelEntry, result, state, addFile, parsedFiles, cancellationToken).ConfigureAwait(false);
+            }
+
+            foreach (DriveIndexEntry soundEntry in soundEntries)
+            {
+                await ProcessVehicleSoundAsync(soundEntry, result, state, addFile, parsedFiles, cancellationToken).ConfigureAwait(false);
             }
 
             var atsTargets = new List<string>(veh.AtsAny);
@@ -470,31 +597,20 @@ namespace ScenarioOnDrive.Core.Parser
                 DriveIndexEntry dllEntry;
                 if (TryResolveEntry(vehEntry.VirtualPath, rel, "Vehicle.Ats", result, out dllEntry))
                 {
-                    await ProcessPluginDllAsync(dllEntry, options, result, addFile, parsedFiles, syncedPluginFolders, cancellationToken).ConfigureAwait(false);
+                    await ProcessPluginDllAsync(dllEntry, options, result, state, addFile, parsedFiles, syncedPluginFolders, cancellationToken).ConfigureAwait(false);
                 }
             }
 
-            // Convention: BveEX VehiclePluginUsing.xml next to Vehicle.txt or in BveExPlugins/AtsExPlugins
-            string vehDir = BvePathNormalizer.GetDirectoryName(vehEntry.VirtualPath);
-            string[] xmlCandidates =
+            foreach (DriveIndexEntry xmlEntry in xmlEntries)
             {
-                BvePathNormalizer.Combine(vehDir, "VehiclePluginUsing.xml"),
-                BvePathNormalizer.Combine(vehDir, "BveExPlugins\\VehiclePluginUsing.xml"),
-                BvePathNormalizer.Combine(vehDir, "AtsExPlugins\\VehiclePluginUsing.xml")
-            };
-            foreach (string candidate in xmlCandidates)
-            {
-                DriveIndexEntry xmlEntry;
-                if (_index.TryGetByPath(candidate, out xmlEntry) && !xmlEntry.IsFolder)
-                {
-                    await ProcessPluginXmlAsync(xmlEntry, options, result, addFile, parsedFiles, syncedPluginFolders, cancellationToken).ConfigureAwait(false);
-                }
+                await ProcessPluginXmlAsync(xmlEntry, options, result, state, addFile, parsedFiles, syncedPluginFolders, cancellationToken).ConfigureAwait(false);
             }
         }
 
         private async Task ProcessPanelAsync(
             DriveIndexEntry panelEntry,
             DependencyResolutionResult result,
+            ResolveState state,
             Action<DriveIndexEntry> addFile,
             HashSet<string> parsedFiles,
             CancellationToken cancellationToken)
@@ -502,7 +618,7 @@ namespace ScenarioOnDrive.Core.Parser
             if (!parsedFiles.Add(panelEntry.VirtualPath)) return;
             addFile(panelEntry);
 
-            byte[] bytes = await ReadAndCacheAsync(panelEntry, result, cancellationToken).ConfigureAwait(false);
+            byte[] bytes = await ReadAndCacheAsync(panelEntry, result, state, cancellationToken).ConfigureAwait(false);
             foreach (string rel in BveReferenceParser.ParsePanelConfig(BveEncodingDetector.Decode(bytes).Text))
             {
                 TryAddRelative(panelEntry.VirtualPath, rel, "Panel.Image", addFile, result);
@@ -512,6 +628,7 @@ namespace ScenarioOnDrive.Core.Parser
         private async Task ProcessVehicleSoundAsync(
             DriveIndexEntry soundEntry,
             DependencyResolutionResult result,
+            ResolveState state,
             Action<DriveIndexEntry> addFile,
             HashSet<string> parsedFiles,
             CancellationToken cancellationToken)
@@ -519,7 +636,7 @@ namespace ScenarioOnDrive.Core.Parser
             if (!parsedFiles.Add(soundEntry.VirtualPath)) return;
             addFile(soundEntry);
 
-            byte[] bytes = await ReadAndCacheAsync(soundEntry, result, cancellationToken).ConfigureAwait(false);
+            byte[] bytes = await ReadAndCacheAsync(soundEntry, result, state, cancellationToken).ConfigureAwait(false);
             foreach (string rel in BveReferenceParser.ParseVehicleSoundConfig(BveEncodingDetector.Decode(bytes).Text))
             {
                 TryAddRelative(soundEntry.VirtualPath, rel, "Vehicle.SoundAsset", addFile, result);
@@ -530,6 +647,7 @@ namespace ScenarioOnDrive.Core.Parser
             DriveIndexEntry xmlEntry,
             DependencyResolverOptions options,
             DependencyResolutionResult result,
+            ResolveState state,
             Action<DriveIndexEntry> addFile,
             HashSet<string> parsedFiles,
             HashSet<string> syncedPluginFolders,
@@ -538,7 +656,7 @@ namespace ScenarioOnDrive.Core.Parser
             if (!parsedFiles.Add(xmlEntry.VirtualPath)) return;
             addFile(xmlEntry);
 
-            byte[] bytes = await ReadAndCacheAsync(xmlEntry, result, cancellationToken).ConfigureAwait(false);
+            byte[] bytes = await ReadAndCacheAsync(xmlEntry, result, state, cancellationToken).ConfigureAwait(false);
             string xmlText = BveEncodingDetector.Decode(bytes).Text;
             foreach (string rel in BveReferenceParser.ParseBveExXmlPaths(xmlText, includeImages: false))
             {
@@ -550,11 +668,11 @@ namespace ScenarioOnDrive.Core.Parser
                 string ext = BvePathNormalizer.GetExtension(target.VirtualPath);
                 if (ext == ".dll")
                 {
-                    await ProcessPluginDllAsync(target, options, result, addFile, parsedFiles, syncedPluginFolders, cancellationToken).ConfigureAwait(false);
+                    await ProcessPluginDllAsync(target, options, result, state, addFile, parsedFiles, syncedPluginFolders, cancellationToken).ConfigureAwait(false);
                 }
                 else if (ext == ".xml")
                 {
-                    await ProcessPluginXmlAsync(target, options, result, addFile, parsedFiles, syncedPluginFolders, cancellationToken).ConfigureAwait(false);
+                    await ProcessPluginXmlAsync(target, options, result, state, addFile, parsedFiles, syncedPluginFolders, cancellationToken).ConfigureAwait(false);
                 }
                 else
                 {
@@ -567,6 +685,7 @@ namespace ScenarioOnDrive.Core.Parser
             DriveIndexEntry dllEntry,
             DependencyResolverOptions options,
             DependencyResolutionResult result,
+            ResolveState state,
             Action<DriveIndexEntry> addFile,
             HashSet<string> parsedFiles,
             HashSet<string> syncedPluginFolders,
@@ -586,13 +705,13 @@ namespace ScenarioOnDrive.Core.Parser
                 if (_index.TryGetByPath(detailPath, out detailEntry) && !detailEntry.IsFolder && parsedFiles.Add(detailEntry.VirtualPath))
                 {
                     addFile(detailEntry);
-                    byte[] bytes = await ReadAndCacheAsync(detailEntry, result, cancellationToken).ConfigureAwait(false);
+                    byte[] bytes = await ReadAndCacheAsync(detailEntry, result, state, cancellationToken).ConfigureAwait(false);
                     foreach (string childRel in BveReferenceParser.ParseDetailModules(BveEncodingDetector.Decode(bytes).Text))
                     {
                         DriveIndexEntry childEntry;
                         if (TryResolveEntry(detailEntry.VirtualPath, childRel, "DetailModules", result, out childEntry))
                         {
-                            await ProcessPluginDllAsync(childEntry, options, result, addFile, parsedFiles, syncedPluginFolders, cancellationToken).ConfigureAwait(false);
+                            await ProcessPluginDllAsync(childEntry, options, result, state, addFile, parsedFiles, syncedPluginFolders, cancellationToken).ConfigureAwait(false);
                         }
                     }
                 }
@@ -638,6 +757,7 @@ namespace ScenarioOnDrive.Core.Parser
         private async Task ProcessRichLoadConventionAsync(
             DriveIndexEntry scenarioEntry,
             DependencyResolutionResult result,
+            ResolveState state,
             Action<DriveIndexEntry> addFile,
             HashSet<string> parsedFiles,
             CancellationToken cancellationToken)
@@ -667,10 +787,274 @@ namespace ScenarioOnDrive.Core.Parser
             }
 
             addFile(xmlEntry);
-            byte[] bytes = await ReadAndCacheAsync(xmlEntry, result, cancellationToken).ConfigureAwait(false);
+            byte[] bytes = await ReadAndCacheAsync(xmlEntry, result, state, cancellationToken).ConfigureAwait(false);
             foreach (string rel in BveReferenceParser.ParseBveExXmlPaths(BveEncodingDetector.Decode(bytes).Text, includeImages: true))
             {
                 TryAddRelative(xmlEntry.VirtualPath, rel, "BveEx.RichLoad", addFile, result);
+            }
+        }
+
+        private async Task PrefetchBatchAsync(
+            IList<DriveIndexEntry> entries,
+            DependencyResolutionResult result,
+            ResolveState state,
+            CancellationToken cancellationToken)
+        {
+            if (entries == null || entries.Count == 0)
+            {
+                return;
+            }
+
+            // Group uncached entries by EffectiveFileId so shortcuts pointing to the same file only fetch once.
+            var groups = new Dictionary<string, List<DriveIndexEntry>>(StringComparer.OrdinalIgnoreCase);
+            var uniqueTargets = new List<Tuple<DriveIndexEntry, List<DriveIndexEntry>>>();
+            for (int i = 0; i < entries.Count; i++)
+            {
+                DriveIndexEntry entry = entries[i];
+                if (entry == null || entry.IsFolder) continue;
+                lock (state.Sync)
+                {
+                    if (result.PrefetchedTextBytes.ContainsKey(entry.VirtualPath))
+                    {
+                        continue;
+                    }
+                }
+                DriveIndexEntry target = _index.ResolveShortcut(entry) ?? entry;
+                string key = target.EffectiveFileId;
+                List<DriveIndexEntry> aliases;
+                if (!groups.TryGetValue(key, out aliases))
+                {
+                    aliases = new List<DriveIndexEntry>();
+                    groups[key] = aliases;
+                    uniqueTargets.Add(Tuple.Create(target, aliases));
+                }
+                aliases.Add(entry);
+            }
+
+            if (uniqueTargets.Count == 0)
+            {
+                return;
+            }
+
+            Interlocked.Add(ref state.DiscoveredReads, uniqueTargets.Count);
+
+            if (uniqueTargets.Count == 1)
+            {
+                byte[] singleBytes = await ReadAndCacheAsync(uniqueTargets[0].Item2[0], result, state, cancellationToken).ConfigureAwait(false);
+                for (int j = 1; j < uniqueTargets[0].Item2.Count; j++)
+                {
+                    StorePrefetchIfWithinBudget(uniqueTargets[0].Item2[j].VirtualPath, singleBytes, result, state);
+                }
+                return;
+            }
+
+            using (var linkedCts = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken))
+            using (var gate = new SemaphoreSlim(state.MaxConcurrency, state.MaxConcurrency))
+            {
+                var tasks = new List<Task>(uniqueTargets.Count);
+                Exception fatal = null;
+                try
+                {
+                    for (int i = 0; i < uniqueTargets.Count; i++)
+                    {
+                        Tuple<DriveIndexEntry, List<DriveIndexEntry>> item = uniqueTargets[i];
+                        await gate.WaitAsync(linkedCts.Token).ConfigureAwait(false);
+                        tasks.Add(Task.Run(async () =>
+                        {
+                            try
+                            {
+                                byte[] bytes = await _reader.ReadBytesAsync(item.Item1, linkedCts.Token).ConfigureAwait(false);
+                                byte[] safeBytes = bytes ?? new byte[0];
+                                for (int j = 0; j < item.Item2.Count; j++)
+                                {
+                                    StorePrefetchIfWithinBudget(item.Item2[j].VirtualPath, safeBytes, result, state);
+                                }
+                                ReportReadProgress(state, item.Item2[0].VirtualPath);
+                            }
+                            catch (OperationCanceledException)
+                            {
+                                // Handled via outer token.
+                            }
+                            catch (Exception ex)
+                            {
+                                Interlocked.CompareExchange(ref fatal, ex, null);
+                                linkedCts.Cancel();
+                            }
+                            finally
+                            {
+                                gate.Release();
+                            }
+                        }));
+                    }
+                }
+                catch (OperationCanceledException)
+                {
+                    // Wait for already-dispatched workers before disposing SemaphoreSlim.
+                }
+                finally
+                {
+                    await Task.WhenAll(tasks).ConfigureAwait(false);
+                }
+
+                cancellationToken.ThrowIfCancellationRequested();
+                if (fatal != null)
+                {
+                    throw fatal;
+                }
+            }
+        }
+
+        private async Task ProcessModelsParallelAsync(
+            IList<DriveIndexEntry> models,
+            DependencyResolutionResult result,
+            ResolveState state,
+            Action<DriveIndexEntry> addFile,
+            CancellationToken cancellationToken)
+        {
+            var uniqueTargets = new List<Tuple<DriveIndexEntry, List<DriveIndexEntry>>>();
+            var byEffectiveId = new Dictionary<string, List<DriveIndexEntry>>(StringComparer.OrdinalIgnoreCase);
+
+            for (int i = 0; i < models.Count; i++)
+            {
+                DriveIndexEntry model = models[i];
+                DriveIndexEntry target = _index.ResolveShortcut(model) ?? model;
+                string key = target.EffectiveFileId;
+                List<DriveIndexEntry> aliases;
+                if (!byEffectiveId.TryGetValue(key, out aliases))
+                {
+                    aliases = new List<DriveIndexEntry>();
+                    byEffectiveId[key] = aliases;
+                    uniqueTargets.Add(Tuple.Create(target, aliases));
+                }
+                aliases.Add(model);
+            }
+
+            if (uniqueTargets.Count == 0)
+            {
+                return;
+            }
+
+            Interlocked.Add(ref state.DiscoveredReads, uniqueTargets.Count);
+            var outcomes = new ModelParseOutcome[uniqueTargets.Count];
+
+            using (var linkedCts = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken))
+            using (var gate = new SemaphoreSlim(state.MaxConcurrency, state.MaxConcurrency))
+            {
+                var tasks = new List<Task>(uniqueTargets.Count);
+                Exception fatal = null;
+                try
+                {
+                    for (int i = 0; i < uniqueTargets.Count; i++)
+                    {
+                        int idx = i;
+                        Tuple<DriveIndexEntry, List<DriveIndexEntry>> item = uniqueTargets[idx];
+                        await gate.WaitAsync(linkedCts.Token).ConfigureAwait(false);
+                        tasks.Add(Task.Run(async () =>
+                        {
+                            DriveIndexEntry primaryEntry = item.Item2[0];
+                            try
+                            {
+                                byte[] bytes = null;
+                                lock (state.Sync)
+                                {
+                                    result.PrefetchedTextBytes.TryGetValue(primaryEntry.VirtualPath, out bytes);
+                                }
+                                if (bytes == null)
+                                {
+                                    bytes = await _reader.ReadBytesAsync(item.Item1, linkedCts.Token).ConfigureAwait(false) ?? new byte[0];
+                                    for (int j = 0; j < item.Item2.Count; j++)
+                                    {
+                                        StorePrefetchIfWithinBudget(item.Item2[j].VirtualPath, bytes, result, state);
+                                    }
+                                }
+
+                                string ext = BvePathNormalizer.GetExtension(primaryEntry.VirtualPath);
+                                var outcome = new ModelParseOutcome { Entry = primaryEntry };
+                                if (ext == ".x")
+                                {
+                                    ParsedXModelResult xRes = BveReferenceParser.ParseXModel(bytes);
+                                    outcome.IsBinary = xRes.IsBinary;
+                                    outcome.Textures.AddRange(xRes.TexturePaths);
+                                }
+                                else
+                                {
+                                    IList<string> textures = BveReferenceParser.ParseCsvOrB3dModel(BveEncodingDetector.Decode(bytes).Text);
+                                    outcome.Textures.AddRange(textures);
+                                }
+                                outcomes[idx] = outcome;
+                                ReportReadProgress(state, primaryEntry.VirtualPath);
+                            }
+                            catch (OperationCanceledException)
+                            {
+                                // Handled via outer token.
+                            }
+                            catch (Drive.OAuthReauthRequiredException ex)
+                            {
+                                Interlocked.CompareExchange(ref fatal, ex, null);
+                                linkedCts.Cancel();
+                            }
+                            catch (Drive.DriveQuotaExceededException ex)
+                            {
+                                Interlocked.CompareExchange(ref fatal, ex, null);
+                                linkedCts.Cancel();
+                            }
+                            catch (Drive.AbusiveFileBlockedException ex)
+                            {
+                                Interlocked.CompareExchange(ref fatal, ex, null);
+                                linkedCts.Cancel();
+                            }
+                            catch (Exception ex)
+                            {
+                                outcomes[idx] = new ModelParseOutcome { Entry = primaryEntry, Failed = true, ErrorMessage = ex.Message };
+                                ReportReadProgress(state, primaryEntry.VirtualPath);
+                            }
+                            finally
+                            {
+                                gate.Release();
+                            }
+                        }));
+                    }
+                }
+                catch (OperationCanceledException)
+                {
+                    // Wait for already-dispatched workers before disposing SemaphoreSlim.
+                }
+                finally
+                {
+                    await Task.WhenAll(tasks).ConfigureAwait(false);
+                }
+
+                cancellationToken.ThrowIfCancellationRequested();
+                if (fatal != null)
+                {
+                    throw fatal;
+                }
+            }
+
+            for (int i = 0; i < outcomes.Length; i++)
+            {
+                ModelParseOutcome outcome = outcomes[i];
+                if (outcome == null) continue;
+                List<DriveIndexEntry> aliases = uniqueTargets[i].Item2;
+                if (outcome.Failed)
+                {
+                    result.Warnings.Add($"Failed to inspect model '{outcome.Entry.VirtualPath}' (will still try downloading): {outcome.ErrorMessage}");
+                    continue;
+                }
+
+                for (int j = 0; j < aliases.Count; j++)
+                {
+                    DriveIndexEntry modelEntry = aliases[j];
+                    string kind = BvePathNormalizer.GetExtension(modelEntry.VirtualPath) == ".x" ? "Model.X.Texture" : "Model.Texture";
+                    foreach (string tex in outcome.Textures)
+                    {
+                        TryAddRelative(modelEntry.VirtualPath, tex, kind, addFile, result);
+                    }
+                    if (outcome.IsBinary && outcome.Textures.Count == 0)
+                    {
+                        result.Warnings.Add($"Binary .x model had no extractable texture names (consider whole route sync if textures are missing): {modelEntry.VirtualPath}");
+                    }
+                }
             }
         }
 
@@ -743,17 +1127,62 @@ namespace ScenarioOnDrive.Core.Parser
         private async Task<byte[]> ReadAndCacheAsync(
             DriveIndexEntry entry,
             DependencyResolutionResult result,
+            ResolveState state,
             CancellationToken cancellationToken)
         {
-            byte[] cached;
-            if (result.PrefetchedTextBytes.TryGetValue(entry.VirtualPath, out cached))
+            lock (state.Sync)
             {
-                return cached;
+                byte[] cached;
+                if (result.PrefetchedTextBytes.TryGetValue(entry.VirtualPath, out cached))
+                {
+                    return cached;
+                }
             }
             DriveIndexEntry target = _index.ResolveShortcut(entry) ?? entry;
-            byte[] bytes = await _reader.ReadBytesAsync(target, cancellationToken).ConfigureAwait(false);
-            result.PrefetchedTextBytes[entry.VirtualPath] = bytes ?? new byte[0];
-            return result.PrefetchedTextBytes[entry.VirtualPath];
+            byte[] bytes = await _reader.ReadBytesAsync(target, cancellationToken).ConfigureAwait(false) ?? new byte[0];
+            StorePrefetchIfWithinBudget(entry.VirtualPath, bytes, result, state);
+            ReportReadProgress(state, entry.VirtualPath);
+            return bytes;
+        }
+
+        private static void StorePrefetchIfWithinBudget(string virtualPath, byte[] bytes, DependencyResolutionResult result, ResolveState state)
+        {
+            if (bytes == null || bytes.Length > state.Options.MaxSinglePrefetchBytes)
+            {
+                return;
+            }
+            lock (state.Sync)
+            {
+                if (result.PrefetchedTextBytes.ContainsKey(virtualPath))
+                {
+                    return;
+                }
+                if (state.TotalCachedBytes + bytes.Length <= state.Options.MaxPrefetchCacheBytes)
+                {
+                    result.PrefetchedTextBytes[virtualPath] = bytes;
+                    state.TotalCachedBytes += bytes.Length;
+                }
+            }
+        }
+
+        private static void ReportReadProgress(ResolveState state, string currentFile)
+        {
+            int done = Interlocked.Increment(ref state.CompletedReads);
+            int total = Volatile.Read(ref state.DiscoveredReads);
+            if (state.Progress == null)
+            {
+                return;
+            }
+            if (done == 1 || done >= total || total < 100 || done % 4 == 0)
+            {
+                state.Progress.Report(new DependencyResolveProgress
+                {
+                    CompletedReads = done,
+                    DiscoveredReads = Math.Max(done, total),
+                    PlannedFiles = Volatile.Read(ref state.PlannedCountSnapshot),
+                    CurrentFile = currentFile ?? string.Empty
+                });
+            }
         }
 
         private static DriveIndexEntry CreateEffectiveCopy(DriveIndexEntry linkEntry, DriveIndexEntry resolvedTarget)

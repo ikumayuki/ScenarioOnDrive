@@ -38,6 +38,7 @@ namespace ScenarioOnDrive.Tests
                 SyncTest("BveReferenceParser_AllFormatsAndXxeGuard", TestBveReferenceParser),
                 AsyncTest("DependencyResolver_FullGraphArchAndGuards", TestDependencyResolver),
                 AsyncTest("DependencyResolver_CircularIncludeTerminates", TestCircularInclude),
+                AsyncTest("DependencyResolver_ParallelModelsProgressAndBudget", TestDependencyResolverParallelAndBudget),
                 SyncTest("DllInspector_TrustNewAndModified", TestDllInspector),
                 SyncTest("SessionCacheManager_IsolationPendingDeleteAndLru", TestSessionCacheManager),
                 SyncTest("DriveUrlParser_ExtractsIds", TestDriveUrlParser),
@@ -439,6 +440,103 @@ namespace ScenarioOnDrive.Tests
             index.TryGetByPath("Run.txt", out sc);
             var res = await resolver.ResolveAsync(sc, new DependencyResolverOptions());
             AssertEqual(3, res.PlannedFiles.Count, "Circular include terminates with 3 files");
+        }
+
+        private static async Task TestDependencyResolverParallelAndBudget()
+        {
+            var files = new Dictionary<string, byte[]>(StringComparer.OrdinalIgnoreCase);
+            var entries = new List<DriveIndexEntry>();
+            Action<string, string, byte[]> add = (id, path, bytes) =>
+            {
+                files[id] = bytes;
+                entries.Add(new DriveIndexEntry { FileId = id, Name = BvePathNormalizer.GetFileName(path), VirtualPath = path, Size = bytes.Length });
+            };
+
+            add("sc", @"Run.txt", Encoding.UTF8.GetBytes("BveTs Scenario 2.00\nRoute = Map.txt\n"));
+            add("map", @"Map.txt", Encoding.UTF8.GetBytes("BveTs Map 2.02\nStructure.Load('Str.csv');\n"));
+            var strSb = new StringBuilder("BveTs Structure List 2.00\n");
+            for (int i = 0; i < 12; i++)
+            {
+                strSb.AppendLine($"k{i}, Models\\M{i}.x");
+                byte[] xBytes = i == 0
+                    ? Encoding.ASCII.GetBytes("xof 0303bin 0032\0\0wall.PNG\0notatex.pngx\0roof_2.dds\0")
+                    : Encoding.ASCII.GetBytes($"xof 0303txt 0032\nMaterial {{ TextureFilename {{ \"tex{i}.png\"; }} }}");
+                if (i != 11)
+                {
+                    add("m" + i, $@"Models\M{i}.x", xBytes);
+                }
+                else
+                {
+                    // Entry exists in index but reader throws -> resolver must warn & continue instead of aborting
+                    entries.Add(new DriveIndexEntry { FileId = "m11", Name = "M11.x", VirtualPath = @"Models\M11.x", Size = 10 });
+                }
+                add("t" + i, i == 0 ? @"Models\wall.PNG" : $@"Models\tex{i}.png", new byte[] { 1 });
+            }
+            add("roof2", @"Models\roof_2.dds", new byte[] { 2 });
+            add("str", @"Str.csv", Encoding.UTF8.GetBytes(strSb.ToString()));
+
+            var index = new DriveIndex(new DriveIndexData { RootFolderId = "root", Entries = entries });
+            var reader = new DelayedMemoryContentReader(files, delayMs: 40);
+            var resolver = new DependencyResolver(index, reader);
+            var progressEvents = new List<DependencyResolveProgress>();
+
+            DriveIndexEntry scEntry;
+            index.TryGetByPath("Run.txt", out scEntry);
+            var res = await resolver.ResolveAsync(
+                scEntry,
+                new DependencyResolverOptions { MaxConcurrentReads = 8, MaxSinglePrefetchBytes = 20 },
+                CancellationToken.None,
+                new SyncProgress<DependencyResolveProgress>(p => progressEvents.Add(p)));
+
+            AssertTrue(reader.MaxInFlight >= 2, $"Expected parallel model reads, got MaxInFlight={reader.MaxInFlight}");
+            AssertTrue(progressEvents.Count > 0 && progressEvents.Last().CompletedReads >= 12, "Progress reported completed reads");
+            var plannedPaths = res.PlannedFiles.Select(f => f.VirtualPath).ToList();
+            AssertContainsPath(plannedPaths, @"Models\wall.PNG", "Binary .x uppercase ext detected");
+            AssertContainsPath(plannedPaths, @"Models\roof_2.dds", "Binary .x second texture detected");
+            AssertContainsPath(plannedPaths, @"Models\tex5.png", "Oversized model still parsed even when skipped from prefetch cache");
+            AssertTrue(!res.PrefetchedTextBytes.ContainsKey(@"Models\M5.x"), "Model larger than MaxSinglePrefetchBytes excluded from RAM cache");
+            AssertTrue(res.Warnings.Any(w => w.Contains("M11.x")), "Unreadable model emits warning without aborting route");
+        }
+
+        private sealed class DelayedMemoryContentReader : IDriveContentReader
+        {
+            private readonly Dictionary<string, byte[]> _files;
+            private readonly int _delayMs;
+            private int _inFlight;
+            public int MaxInFlight;
+
+            public DelayedMemoryContentReader(Dictionary<string, byte[]> files, int delayMs)
+            {
+                _files = files;
+                _delayMs = delayMs;
+            }
+
+            public async Task<byte[]> ReadBytesAsync(DriveIndexEntry entry, CancellationToken cancellationToken)
+            {
+                int cur = Interlocked.Increment(ref _inFlight);
+                int prev;
+                do
+                {
+                    prev = Volatile.Read(ref MaxInFlight);
+                    if (cur <= prev) break;
+                }
+                while (Interlocked.CompareExchange(ref MaxInFlight, cur, prev) != prev);
+
+                try
+                {
+                    await Task.Delay(_delayMs, cancellationToken).ConfigureAwait(false);
+                    byte[] bytes;
+                    if (!_files.TryGetValue(entry.EffectiveFileId, out bytes))
+                    {
+                        throw new FileNotFoundException("Mock missing: " + entry.EffectiveFileId);
+                    }
+                    return bytes;
+                }
+                finally
+                {
+                    Interlocked.Decrement(ref _inFlight);
+                }
+            }
         }
 
         private static void TestDllInspector()

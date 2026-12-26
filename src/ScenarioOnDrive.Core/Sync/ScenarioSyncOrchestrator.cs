@@ -116,7 +116,8 @@ namespace ScenarioOnDrive.Core.Sync
             bool is64BitTarget,
             bool forceWholeVehicleFolders = false,
             bool forceWholeRouteFolder = false,
-            CancellationToken cancellationToken = default(CancellationToken))
+            CancellationToken cancellationToken = default(CancellationToken),
+            IProgress<DependencyResolveProgress> resolveProgress = null)
         {
             var resolver = new DependencyResolver(_index, _reader, _ruleStore);
             var options = new DependencyResolverOptions
@@ -125,11 +126,12 @@ namespace ScenarioOnDrive.Core.Sync
                 DownloadBothPluginArchitectures = _config.DownloadBothPluginArchitectures,
                 MaxAutoSyncFolderFiles = _config.MaxAutoSyncFolderFiles,
                 MaxAutoSyncFolderBytes = _config.MaxAutoSyncFolderBytes,
+                MaxConcurrentReads = Math.Max(10, Math.Min(16, _config.MaxConcurrentDownloads)),
                 ForceWholeVehicleFolders = forceWholeVehicleFolders,
                 ForceWholeRouteFolder = forceWholeRouteFolder
             };
 
-            DependencyResolutionResult resolution = await resolver.ResolveAsync(scenarioEntry, options, cancellationToken).ConfigureAwait(false);
+            DependencyResolutionResult resolution = await resolver.ResolveAsync(scenarioEntry, options, cancellationToken, resolveProgress).ConfigureAwait(false);
             string localScenarioPath = BvePathNormalizer.MapToLocalPath(sessionDirectory, scenarioEntry.VirtualPath);
 
             var plan = new ScenarioSyncPlan
