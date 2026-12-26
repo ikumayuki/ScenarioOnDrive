@@ -849,7 +849,7 @@ namespace ScenarioOnDrive.Core.Parser
 
                 if (key == "image" || key == "daytimeimage" || key == "nighttimeimage" ||
                     key == "background" || key == "backgroundimage" || key == "font" ||
-                    ImageExtensions.Contains(BvePathNormalizer.GetExtension(value)))
+                    ImageExtensions.Contains(BvePathNormalizer.GetExtension(value.TrimEnd('.', ' '))))
                 {
                     paths.Add(value);
                 }
@@ -868,13 +868,15 @@ namespace ScenarioOnDrive.Core.Parser
                     continue;
                 }
 
-                Match m = KeyValueRegex.Match(line);
-                if (!m.Success) continue;
+                // BVE Vehicle Sound keys frequently contain spaces (e.g. "BC Release High", "Open Left", "Close Right").
+                int eq = line.IndexOf('=');
+                if (eq <= 0) continue;
 
-                string value = Unquote(m.Groups[2].Value.Trim());
+                string value = Unquote(line.Substring(eq + 1).Trim());
                 if (string.IsNullOrWhiteSpace(value)) continue;
 
-                if (AudioExtensions.Contains(BvePathNormalizer.GetExtension(value)) || value.Contains("\\") || value.Contains("/"))
+                string ext = BvePathNormalizer.GetExtension(value.TrimEnd('.', ' '));
+                if (AudioExtensions.Contains(ext) || value.Contains("\\") || value.Contains("/"))
                 {
                     paths.Add(value);
                 }

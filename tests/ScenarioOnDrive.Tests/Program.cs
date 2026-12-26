@@ -803,6 +803,39 @@ namespace ScenarioOnDrive.Tests
             AssertContainsPath(paths, @"Scenarios\Trains\607\RootHelper.dll", "Vehicle-root DLL synced");
             AssertNotContainsPath(paths, @"Scenarios\Trains\607\Sub\Unrelated.bin", "Vehicle-root subfolder NOT auto-synced by DLL");
             AssertTrue(res.Warnings.Any(w => w.Contains("Compressed .x model")), "Compressed .x emits specific warning");
+
+            // 7. Trailing-dot panel images (Win32 strips trailing dots) + spaced Vehicle Sound keys
+            string normDot;
+            AssertTrue(BvePathNormalizer.TryResolveRelative(@"Panel\607.txt", "prs_low.png.", out normDot), "Trailing dot path resolves");
+            AssertEqual(@"Panel\prs_low.png", normDot, "Trailing dot stripped matching Win32");
+
+            IList<string> panelPaths = BveReferenceParser.ParsePanelConfig(
+                "[Needle]\n" +
+                "DaytimeImage = prs_low.png.\n" +
+                "NighttimeImage = prs_low_n.png.\n" +
+                "CustomKey = gauge.png.\n");
+            AssertContainsPath(panelPaths, "prs_low.png.", "Panel DaytimeImage extracted");
+            AssertContainsPath(panelPaths, "prs_low_n.png.", "Panel NighttimeImage extracted");
+            AssertContainsPath(panelPaths, "gauge.png.", "Panel extension check ignores trailing dot");
+
+            IList<string> soundPaths = BveReferenceParser.ParseVehicleSoundConfig(
+                "BveTs Vehicle Sound 3.01\n" +
+                "[Brake]\n" +
+                "BC Release High = AirHigh.wav\n" +
+                "BC Release = Air.wav\n" +
+                "BC Release Full = AirZero.wav\n" +
+                "[Door]\n" +
+                "Open Left = DoorOpn_u.wav\n" +
+                "Open Right = DoorOpn_y.wav\n" +
+                "Close Left = DoorCls_u1.wav\n" +
+                "Close Right = DoorCls_y.wav\n");
+            AssertContainsPath(soundPaths, "AirHigh.wav", "Spaced key BC Release High");
+            AssertContainsPath(soundPaths, "Air.wav", "Spaced key BC Release");
+            AssertContainsPath(soundPaths, "AirZero.wav", "Spaced key BC Release Full");
+            AssertContainsPath(soundPaths, "DoorOpn_u.wav", "Spaced key Open Left");
+            AssertContainsPath(soundPaths, "DoorOpn_y.wav", "Spaced key Open Right");
+            AssertContainsPath(soundPaths, "DoorCls_u1.wav", "Spaced key Close Left");
+            AssertContainsPath(soundPaths, "DoorCls_y.wav", "Spaced key Close Right");
         }
 
         private sealed class DelayedMemoryContentReader : IDriveContentReader

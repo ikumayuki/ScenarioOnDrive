@@ -63,6 +63,12 @@ namespace ScenarioOnDrive.Core.Paths
                     stack.RemoveAt(stack.Count - 1);
                     continue;
                 }
+                // Win32 strips trailing spaces and dots from file/folder names (e.g. "prs_low.png." -> "prs_low.png").
+                part = part.TrimEnd('.', ' ');
+                if (part.Length == 0)
+                {
+                    continue;
+                }
                 if (ContainsInvalidSegmentChars(part))
                 {
                     return null;
@@ -96,9 +102,9 @@ namespace ScenarioOnDrive.Core.Paths
                     {
                         return false; // double backslash
                     }
-                    if (path[i - 1] == ' ')
+                    if (path[i - 1] == ' ' || path[i - 1] == '.')
                     {
-                        return false; // trailing space in segment
+                        return false; // trailing space or dot in segment
                     }
                     if (segLen == 1 && path[segStart] == '.')
                     {
