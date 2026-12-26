@@ -120,6 +120,9 @@ namespace ScenarioOnDrive.Core.Drive
         [DataMember(Name = "nextPageToken")]
         public string NextPageToken { get; set; }
 
+        [DataMember(Name = "incompleteSearch")]
+        public bool IncompleteSearch { get; set; }
+
         [DataMember(Name = "files")]
         public List<DriveFileDto> Files { get; set; }
     }

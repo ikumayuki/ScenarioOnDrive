@@ -115,6 +115,7 @@ namespace ScenarioOnDrive.Core.Storage
             DataDirectory = dataDirectory;
             ConfigFile = Path.Combine(dataDirectory, "config.json");
             IndexFile = Path.Combine(dataDirectory, "index.json");
+            IndexBinaryFile = Path.Combine(dataDirectory, "index.bin");
             RulesFile = Path.Combine(dataDirectory, "rules.json");
             TrustFile = Path.Combine(dataDirectory, "trust.json");
             HistoryFile = Path.Combine(dataDirectory, "history.json");
@@ -126,6 +127,7 @@ namespace ScenarioOnDrive.Core.Storage
         public string DataDirectory { get; }
         public string ConfigFile { get; }
         public string IndexFile { get; }
+        public string IndexBinaryFile { get; }
         public string RulesFile { get; }
         public string TrustFile { get; }
         public string HistoryFile { get; }

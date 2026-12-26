@@ -83,7 +83,7 @@ namespace ScenarioOnDrive.Helper
             _config = JsonFileStore.LoadOrDefault(_paths.ConfigFile, () => new AppConfig());
             _config.ClampDefaults();
 
-            _indexStore = new DriveIndexStore(_paths.IndexFile);
+            _indexStore = new DriveIndexStore(_paths.IndexBinaryFile, _paths.IndexFile, _logger);
             _index = _indexStore.Load();
             _ruleStore = new RuleStore(_paths.RulesFile);
             _trustStore = new TrustStore(_paths.TrustFile);
@@ -479,10 +479,23 @@ namespace ScenarioOnDrive.Helper
             }
 
             SetBusy(true, "Drive インデックスを更新中...");
+            var stopwatch = System.Diagnostics.Stopwatch.StartNew();
             var progress = new Progress<IndexProgress>(p =>
             {
                 _progressBar.Style = ProgressBarStyle.Marquee;
-                _statusLabel.Text = $"スキャン中: {p.FoldersScanned} フォルダ / {p.ItemsIndexed} 項目 - {p.CurrentFolderPath}";
+                string elapsed = FormatElapsed(stopwatch.Elapsed);
+                if (p.PagesFetched > 0 && string.Equals(p.Phase, "メタデータ一括取得中", StringComparison.Ordinal))
+                {
+                    _statusLabel.Text = $"一括取得中: {p.PagesFetched:N0} ページ / {p.TotalItemsSeen:N0} 項目 (経過 {elapsed})";
+                }
+                else if (!string.IsNullOrEmpty(p.Phase))
+                {
+                    _statusLabel.Text = $"{p.Phase}: {p.FoldersScanned:N0} フォルダ / {p.ItemsIndexed:N0} 項目 (経過 {elapsed}) - {p.CurrentFolderPath}";
+                }
+                else
+                {
+                    _statusLabel.Text = $"スキャン中: {p.FoldersScanned:N0} フォルダ / {p.ItemsIndexed:N0} 項目 (経過 {elapsed}) - {p.CurrentFolderPath}";
+                }
             });
 
             try
@@ -491,14 +504,18 @@ namespace ScenarioOnDrive.Helper
                                  string.IsNullOrWhiteSpace(_index.StartPageToken) ||
                                  !string.Equals(_index.RootFolderId, _config.DriveRootFolderId, StringComparison.OrdinalIgnoreCase);
 
-                _index = forceFull
+                DriveIndex newIndex = forceFull
                     ? await _driveClient.BuildFullIndexAsync(_config.DriveRootFolderId, progress, _activeCts.Token)
                     : await _driveClient.UpdateIndexIncrementalAsync(_index, progress, _activeCts.Token);
 
-                _indexStore.Save(_index);
+                _statusLabel.Text = $"インデックス保存中... ({newIndex.FileCount:N0} ファイル)";
+                await Task.Run(() => _indexStore.Save(newIndex));
+                _index = newIndex;
+
                 PopulateScenarioList();
                 PopulateDiagnostics(null);
-                _statusLabel.Text = $"インデックス更新完了（{_index.AllFiles.Count()} ファイル / 重複警告 {_index.DuplicateWarnings.Count} 件）";
+                stopwatch.Stop();
+                _statusLabel.Text = $"インデックス更新完了（{_index.FileCount:N0} ファイル / 重複警告 {_index.DuplicateWarnings.Count} 件 / 経過 {FormatElapsed(stopwatch.Elapsed)}）";
             }
             catch (OAuthReauthRequiredException ex)
             {
@@ -520,6 +537,13 @@ namespace ScenarioOnDrive.Helper
             }
         }
 
+        private static string FormatElapsed(TimeSpan elapsed)
+        {
+            return elapsed.TotalHours >= 1
+                ? elapsed.ToString(@"h\:mm\:ss")
+                : elapsed.ToString(@"mm\:ss");
+        }
+
         private async Task LaunchDirectIdAsync()
         {
             string fileId;
@@ -529,9 +553,12 @@ namespace ScenarioOnDrive.Helper
                 return;
             }
 
-            DriveIndexEntry entry = _index.AllFiles.FirstOrDefault(f =>
-                string.Equals(f.FileId, fileId, StringComparison.OrdinalIgnoreCase) ||
-                string.Equals(f.EffectiveFileId, fileId, StringComparison.OrdinalIgnoreCase));
+            DriveIndexEntry entry;
+            if (!_index.TryGetById(fileId, out entry) || entry.IsFolder)
+            {
+                entry = _index.AllFiles.FirstOrDefault(f =>
+                    string.Equals(f.EffectiveFileId, fileId, StringComparison.OrdinalIgnoreCase));
+            }
 
             if (entry == null)
             {
@@ -752,19 +779,34 @@ namespace ScenarioOnDrive.Helper
                 _scenarioListView.Items.Clear();
                 string filter = (_searchBox.Text ?? string.Empty).Trim();
                 bool filterNonScenarios = _showAllTxtCheck == null || !_showAllTxtCheck.Checked;
-                foreach (DriveIndexEntry entry in _index.FindScenarioCandidates(filterNonScenarios))
+
+                var historyByPath = new Dictionary<string, ScenarioPlayHistoryEntry>(_historyStore.Entries.Count, StringComparer.OrdinalIgnoreCase);
+                for (int i = 0; i < _historyStore.Entries.Count; i++)
                 {
+                    ScenarioPlayHistoryEntry h = _historyStore.Entries[i];
+                    if (h != null && !string.IsNullOrEmpty(h.ScenarioVirtualPath))
+                    {
+                        historyByPath[h.ScenarioVirtualPath] = h;
+                    }
+                }
+
+                IList<DriveIndexEntry> candidates = _index.FindScenarioCandidates(filterNonScenarios);
+                var items = new List<ListViewItem>(candidates.Count);
+                for (int i = 0; i < candidates.Count; i++)
+                {
+                    DriveIndexEntry entry = candidates[i];
                     if (!string.IsNullOrEmpty(filter) &&
                         entry.VirtualPath.IndexOf(filter, StringComparison.OrdinalIgnoreCase) < 0)
                     {
                         continue;
                     }
 
-                    ScenarioPlayHistoryEntry history = _historyStore.Find(entry.VirtualPath);
+                    ScenarioPlayHistoryEntry history;
+                    historyByPath.TryGetValue(entry.VirtualPath, out history);
                     string updateBadge = history == null ? "未プレイ" : "履歴あり";
-                    if (history != null)
+                    if (history != null && history.Files != null)
                     {
-                        PlayHistoryFileFingerprint prevScenario = history.Files?.FirstOrDefault(f =>
+                        PlayHistoryFileFingerprint prevScenario = history.Files.FirstOrDefault(f =>
                             string.Equals(f.VirtualPath, entry.VirtualPath, StringComparison.OrdinalIgnoreCase));
                         if (prevScenario != null &&
                             (!string.Equals(prevScenario.Md5Checksum, entry.Md5Checksum, StringComparison.OrdinalIgnoreCase) ||
@@ -778,7 +820,12 @@ namespace ScenarioOnDrive.Helper
                     item.SubItems.Add(updateBadge);
                     item.SubItems.Add(entry.Size < 1024 ? entry.Size + " B" : (entry.Size / 1024.0).ToString("0.0") + " KB");
                     item.SubItems.Add(entry.ModifiedTimeUtc);
-                    _scenarioListView.Items.Add(item);
+                    items.Add(item);
+                }
+
+                if (items.Count > 0)
+                {
+                    _scenarioListView.Items.AddRange(items.ToArray());
                 }
             }
             finally
@@ -813,7 +860,7 @@ namespace ScenarioOnDrive.Helper
         {
             var lines = new List<string>();
             lines.Add($"インデックス最終更新: {_index.LastSyncedUtc}");
-            lines.Add($"インデックスファイル数: {_index.AllFiles.Count()}");
+            lines.Add($"インデックスファイル数: {_index.FileCount:N0}");
             lines.Add($"Drive 同名重複警告: {_index.DuplicateWarnings.Count} 件");
             foreach (DriveDuplicateWarning dup in _index.DuplicateWarnings.Take(50))
             {

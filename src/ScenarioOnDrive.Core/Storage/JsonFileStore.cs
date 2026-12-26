@@ -32,12 +32,21 @@ namespace ScenarioOnDrive.Core.Storage
             {
                 return default(T);
             }
-            var serializer = CreateSerializer<T>();
             byte[] bytes = Encoding.UTF8.GetBytes(json);
             using (var ms = new MemoryStream(bytes))
             {
-                return (T)serializer.ReadObject(ms);
+                return DeserializeFromStream<T>(ms);
             }
+        }
+
+        public static T DeserializeFromStream<T>(Stream stream)
+        {
+            if (stream == null)
+            {
+                return default(T);
+            }
+            var serializer = CreateSerializer<T>();
+            return (T)serializer.ReadObject(stream);
         }
 
         public static T LoadOrDefault<T>(string filePath, Func<T> defaultFactory)

@@ -10,12 +10,26 @@ namespace ScenarioOnDrive.Core.Paths
         public const int MaxPathWarningThreshold = 240;
         public const int WindowsMaxPath = 260;
 
+        private static readonly char[] PathSplitChars = { '\\' };
+        private static readonly char[] InvalidSegmentChars = { '\0', ':', '*', '?', '"', '<', '>', '|' };
+        private static readonly char[] InvalidFileNameChars = { '<', '>', ':', '"', '/', '\\', '|', '?', '*' };
+
         /// <summary>
         /// Normalizes a virtual Drive path using backslashes without leading/trailing slashes.
         /// Returns null if the path escapes above root or is rooted/absolute.
         /// </summary>
         public static string NormalizeRelativePath(string path)
         {
+            if (string.IsNullOrEmpty(path))
+            {
+                return null;
+            }
+
+            if (IsAlreadyNormalizedRelativePath(path))
+            {
+                return path;
+            }
+
             if (string.IsNullOrWhiteSpace(path))
             {
                 return null;
@@ -30,7 +44,7 @@ namespace ScenarioOnDrive.Core.Paths
                 return null;
             }
 
-            string[] rawParts = candidate.Split(new[] { '\\' }, StringSplitOptions.RemoveEmptyEntries);
+            string[] rawParts = candidate.Split(PathSplitChars, StringSplitOptions.RemoveEmptyEntries);
             var stack = new List<string>(rawParts.Length);
             foreach (string raw in rawParts)
             {
@@ -57,6 +71,52 @@ namespace ScenarioOnDrive.Core.Paths
             }
 
             return stack.Count == 0 ? string.Empty : string.Join("\\", stack);
+        }
+
+        private static bool IsAlreadyNormalizedRelativePath(string path)
+        {
+            int len = path.Length;
+            if (char.IsWhiteSpace(path[0]) || char.IsWhiteSpace(path[len - 1]))
+            {
+                return false;
+            }
+            if (path[0] == '\\' || path[len - 1] == '\\')
+            {
+                return false;
+            }
+
+            int segStart = 0;
+            for (int i = 0; i <= len; i++)
+            {
+                char c = i < len ? path[i] : '\\';
+                if (c == '\\')
+                {
+                    int segLen = i - segStart;
+                    if (segLen == 0)
+                    {
+                        return false; // double backslash
+                    }
+                    if (path[i - 1] == ' ')
+                    {
+                        return false; // trailing space in segment
+                    }
+                    if (segLen == 1 && path[segStart] == '.')
+                    {
+                        return false;
+                    }
+                    if (segLen == 2 && path[segStart] == '.' && path[segStart + 1] == '.')
+                    {
+                        return false;
+                    }
+                    segStart = i + 1;
+                    continue;
+                }
+                if (c == '/' || c < 32 || c == ':' || c == '*' || c == '?' || c == '"' || c == '<' || c == '>' || c == '|')
+                {
+                    return false;
+                }
+            }
+            return true;
         }
 
         /// <summary>
@@ -109,7 +169,9 @@ namespace ScenarioOnDrive.Core.Paths
             {
                 return string.Empty;
             }
-            string normalized = virtualPath.Replace('/', '\\').Trim('\\');
+            string normalized = (virtualPath.IndexOf('/') >= 0 || virtualPath[0] == '\\' || virtualPath[virtualPath.Length - 1] == '\\')
+                ? virtualPath.Replace('/', '\\').Trim('\\')
+                : virtualPath;
             int idx = normalized.LastIndexOf('\\');
             return idx < 0 ? string.Empty : normalized.Substring(0, idx);
         }
@@ -120,7 +182,9 @@ namespace ScenarioOnDrive.Core.Paths
             {
                 return string.Empty;
             }
-            string normalized = virtualPath.Replace('/', '\\').Trim('\\');
+            string normalized = (virtualPath.IndexOf('/') >= 0 || virtualPath[0] == '\\' || virtualPath[virtualPath.Length - 1] == '\\')
+                ? virtualPath.Replace('/', '\\').Trim('\\')
+                : virtualPath;
             int idx = normalized.LastIndexOf('\\');
             return idx < 0 ? normalized : normalized.Substring(idx + 1);
         }
@@ -193,13 +257,27 @@ namespace ScenarioOnDrive.Core.Paths
             {
                 return "_";
             }
-            char[] invalid = { '<', '>', ':', '"', '/', '\\', '|', '?', '*' };
+
             string result = name;
-            foreach (char c in invalid)
+            if (name.IndexOfAny(InvalidFileNameChars) >= 0)
             {
-                result = result.Replace(c, '_');
+                char[] chars = name.ToCharArray();
+                for (int i = 0; i < chars.Length; i++)
+                {
+                    char c = chars[i];
+                    if (c == '<' || c == '>' || c == ':' || c == '"' || c == '/' || c == '\\' || c == '|' || c == '?' || c == '*')
+                    {
+                        chars[i] = '_';
+                    }
+                }
+                result = new string(chars);
             }
-            result = result.TrimEnd('.', ' ');
+
+            char last = result[result.Length - 1];
+            if (last == '.' || last == ' ')
+            {
+                result = result.TrimEnd('.', ' ');
+            }
             return result.Length == 0 ? "_" : result;
         }
 
@@ -210,11 +288,18 @@ namespace ScenarioOnDrive.Core.Paths
 
         private static bool ContainsInvalidSegmentChars(string segment)
         {
-            if (segment.IndexOfAny(new[] { '\0', ':', '*', '?', '"', '<', '>', '|' }) >= 0)
+            if (segment.IndexOfAny(InvalidSegmentChars) >= 0)
             {
                 return true;
             }
-            return segment.Any(c => c < 32);
+            for (int i = 0; i < segment.Length; i++)
+            {
+                if (segment[i] < 32)
+                {
+                    return true;
+                }
+            }
+            return false;
         }
     }
 }

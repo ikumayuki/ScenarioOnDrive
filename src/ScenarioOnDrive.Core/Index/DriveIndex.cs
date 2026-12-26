@@ -98,9 +98,11 @@ namespace ScenarioOnDrive.Core.Index
     public sealed class DriveIndex
     {
         private readonly DriveIndexData _data;
-        private readonly Dictionary<string, DriveIndexEntry> _byPath = new Dictionary<string, DriveIndexEntry>(StringComparer.OrdinalIgnoreCase);
-        private readonly Dictionary<string, DriveIndexEntry> _byId = new Dictionary<string, DriveIndexEntry>(StringComparer.OrdinalIgnoreCase);
-        private readonly Dictionary<string, List<DriveIndexEntry>> _childrenByFolder = new Dictionary<string, List<DriveIndexEntry>>(StringComparer.OrdinalIgnoreCase);
+        private Dictionary<string, DriveIndexEntry> _byPath;
+        private Dictionary<string, DriveIndexEntry> _byId;
+        private Dictionary<string, List<DriveIndexEntry>> _childrenByFolder;
+        private Dictionary<string, List<string>> _subfoldersByFolder;
+        private int _fileCount;
 
         public DriveIndex(DriveIndexData data)
         {
@@ -114,6 +116,7 @@ namespace ScenarioOnDrive.Core.Index
         public string RootFolderId => _data.RootFolderId;
         public string StartPageToken => _data.StartPageToken;
         public string LastSyncedUtc => _data.LastSyncedUtc;
+        public int FileCount => _fileCount;
         public IReadOnlyList<DriveDuplicateWarning> DuplicateWarnings => _data.DuplicateWarnings;
 
         public IEnumerable<DriveIndexEntry> AllFiles =>
@@ -123,13 +126,18 @@ namespace ScenarioOnDrive.Core.Index
 
         public void RebuildLookup()
         {
-            _byPath.Clear();
-            _byId.Clear();
-            _childrenByFolder.Clear();
+            int count = _data.Entries.Count;
+            int folderCap = Math.Max(16, count / 16);
+            _byPath = new Dictionary<string, DriveIndexEntry>(count, StringComparer.OrdinalIgnoreCase);
+            _byId = new Dictionary<string, DriveIndexEntry>(count, StringComparer.OrdinalIgnoreCase);
+            _childrenByFolder = new Dictionary<string, List<DriveIndexEntry>>(folderCap, StringComparer.OrdinalIgnoreCase);
+            _subfoldersByFolder = new Dictionary<string, List<string>>(folderCap, StringComparer.OrdinalIgnoreCase);
             _data.DuplicateWarnings.Clear();
+            _fileCount = 0;
 
-            foreach (DriveIndexEntry entry in _data.Entries)
+            for (int i = 0; i < count; i++)
             {
+                DriveIndexEntry entry = _data.Entries[i];
                 if (entry == null || string.IsNullOrEmpty(entry.FileId))
                 {
                     continue;
@@ -174,6 +182,11 @@ namespace ScenarioOnDrive.Core.Index
 
             foreach (DriveIndexEntry entry in _byPath.Values)
             {
+                if (!entry.IsFolder)
+                {
+                    _fileCount++;
+                }
+
                 string parentDir = BvePathNormalizer.GetDirectoryName(entry.VirtualPath);
                 List<DriveIndexEntry> list;
                 if (!_childrenByFolder.TryGetValue(parentDir, out list))
@@ -182,6 +195,27 @@ namespace ScenarioOnDrive.Core.Index
                     _childrenByFolder[parentDir] = list;
                 }
                 list.Add(entry);
+            }
+
+            // Build subfolder tree from all populated directory keys so recursive BFS works
+            // even when explicit folder entries are absent (e.g. synthetic test indexes).
+            var registeredDirs = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+            registeredDirs.Add(string.Empty);
+            foreach (string dir in _childrenByFolder.Keys)
+            {
+                string current = dir;
+                while (!string.IsNullOrEmpty(current) && registeredDirs.Add(current))
+                {
+                    string parent = BvePathNormalizer.GetDirectoryName(current);
+                    List<string> subs;
+                    if (!_subfoldersByFolder.TryGetValue(parent, out subs))
+                    {
+                        subs = new List<string>();
+                        _subfoldersByFolder[parent] = subs;
+                    }
+                    subs.Add(current);
+                    current = parent;
+                }
             }
         }
 
@@ -251,7 +285,7 @@ namespace ScenarioOnDrive.Core.Index
             {
                 return true;
             }
-            return _childrenByFolder.ContainsKey(normalized);
+            return _childrenByFolder.ContainsKey(normalized) || _subfoldersByFolder.ContainsKey(normalized);
         }
 
         public IList<DriveIndexEntry> GetDirectChildren(string virtualFolderPath)
@@ -282,15 +316,42 @@ namespace ScenarioOnDrive.Core.Index
                 return result;
             }
 
-            foreach (DriveIndexEntry entry in _byPath.Values)
+            if (string.IsNullOrEmpty(normalized))
             {
-                if (entry.IsFolder)
+                foreach (DriveIndexEntry entry in _byPath.Values)
                 {
-                    continue;
+                    if (!entry.IsFolder)
+                    {
+                        result.Add(entry);
+                    }
                 }
-                if (string.IsNullOrEmpty(normalized) || BvePathNormalizer.IsSubPathOf(entry.VirtualPath, normalized))
+                return result;
+            }
+
+            var queue = new Queue<string>();
+            queue.Enqueue(normalized);
+            while (queue.Count > 0)
+            {
+                string dir = queue.Dequeue();
+                List<DriveIndexEntry> children;
+                if (_childrenByFolder.TryGetValue(dir, out children))
                 {
-                    result.Add(entry);
+                    for (int i = 0; i < children.Count; i++)
+                    {
+                        if (!children[i].IsFolder)
+                        {
+                            result.Add(children[i]);
+                        }
+                    }
+                }
+
+                List<string> subs;
+                if (_subfoldersByFolder.TryGetValue(dir, out subs))
+                {
+                    for (int i = 0; i < subs.Count; i++)
+                    {
+                        queue.Enqueue(subs[i]);
+                    }
                 }
             }
             return result;

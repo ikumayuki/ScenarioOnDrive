@@ -62,6 +62,8 @@ namespace ScenarioOnDrive.Core.Storage
             }
         }
 
+        public IReadOnlyList<ScenarioPlayHistoryEntry> Entries => _db.Entries;
+
         public ScenarioPlayHistoryEntry Find(string scenarioVirtualPath)
         {
             return _db.Entries.FirstOrDefault(e =>

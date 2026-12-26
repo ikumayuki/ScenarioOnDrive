@@ -44,6 +44,9 @@ namespace ScenarioOnDrive.Tests
                 AsyncTest("GoogleOAuthClient_PkceTokenReuseAndInvalidGrant", TestOAuthClient),
                 AsyncTest("GoogleDriveApiClient_IndexChangesRetryAndErrors", TestDriveApiClient),
                 AsyncTest("GoogleDriveApiClient_RecursiveMoveAnd410Fallback", TestDriveIncrementalRecursiveAnd410),
+                AsyncTest("GoogleDriveApiClient_BulkIndexAndShortcuts", TestDriveBulkIndex),
+                SyncTest("DriveIndexStore_BinaryRoundTripJsonFallbackAndBfs", TestDriveIndexBinaryStoreAndBfs),
+                SyncTest("DriveIndex_ScaleSmoke100kEntries", TestDriveIndexScaleSmoke),
                 AsyncTest("ScenarioSyncOrchestrator_EndToEndDeleteAndLearn", TestOrchestratorEndToEnd),
                 SyncTest("HelperProtocol_ArgsAndJsonRoundTrip", TestHelperProtocol)
             };
@@ -746,7 +749,8 @@ namespace ScenarioOnDrive.Tests
                     return JsonResp(HttpStatusCode.OK,
                         "{\"files\":[{\"id\":\"leaf1\",\"name\":\"Deep.txt\",\"mimeType\":\"text/plain\",\"parents\":[\"dirB\"],\"size\":\"4\"}]}");
                 }
-                if (unescaped.Contains("'root' in parents"))
+                if (unescaped.Contains("'root' in parents") ||
+                    (unescaped.Contains("trashed = false") && !unescaped.Contains(" in parents")))
                 {
                     return JsonResp(HttpStatusCode.OK,
                         "{\"files\":[{\"id\":\"full1\",\"name\":\"Full.txt\",\"mimeType\":\"text/plain\",\"parents\":[\"root\"],\"size\":\"4\"}]}");
@@ -767,6 +771,250 @@ namespace ScenarioOnDrive.Tests
             DriveIndexEntry full;
             AssertTrue(rebuilt.TryGetByPath("Full.txt", out full), "410 fallback rebuilt full index");
             AssertEqual("70", rebuilt.StartPageToken, "Rebuilt token saved");
+        }
+
+        private static async Task TestDriveBulkIndex()
+        {
+            var tokenProvider = new StaticTokenProvider("tok");
+            int bulkCalls = 0;
+            int shortcutCrawlCalls = 0;
+            int bfsCalls = 0;
+
+            var handler = new MockHttpHandler(req =>
+            {
+                string url = req.RequestUri.ToString();
+                string unescaped = Uri.UnescapeDataString(url);
+                if (url.Contains("/changes/startPageToken"))
+                {
+                    return JsonResp(HttpStatusCode.OK, "{\"startPageToken\":\"200\"}");
+                }
+                if (unescaped.Contains("trashed = false") && !unescaped.Contains(" in parents"))
+                {
+                    bulkCalls++;
+                    AssertTrue(url.Contains("spaces=drive"), "Bulk query uses spaces=drive");
+                    AssertTrue(url.Contains("pageSize=1000"), "Bulk query uses pageSize=1000");
+                    AssertTrue(!url.Contains("orderBy"), "Bulk query omits orderBy");
+                    AssertTrue(!unescaped.Contains(",trashed,"), "Bulk fields omit redundant trashed");
+
+                    if (!url.Contains("pageToken=pg2"))
+                    {
+                        return JsonResp(HttpStatusCode.OK,
+                            "{\"nextPageToken\":\"pg2\",\"files\":[" +
+                            "{\"id\":\"f_dir\",\"name\":\"中央西線\",\"mimeType\":\"" + DriveMimeTypes.Folder + "\",\"parents\":[\"root\"]}," +
+                            "{\"id\":\"f_other\",\"name\":\"Outside.txt\",\"mimeType\":\"text/plain\",\"parents\":[\"otherRoot\"],\"size\":\"99\"}," +
+                            "{\"id\":\"sc_in_bulk\",\"name\":\"SharedLine\",\"mimeType\":\"" + DriveMimeTypes.Shortcut + "\",\"parents\":[\"root\"],\"shortcutDetails\":{\"targetId\":\"ext_in_bulk\",\"targetMimeType\":\"" + DriveMimeTypes.Folder + "\"}}," +
+                            "{\"id\":\"sc_missing\",\"name\":\"ExternalLink\",\"mimeType\":\"" + DriveMimeTypes.Shortcut + "\",\"parents\":[\"root\"],\"shortcutDetails\":{\"targetId\":\"ext_missing\",\"targetMimeType\":\"" + DriveMimeTypes.Folder + "\"}}" +
+                            "]}");
+                    }
+
+                    return JsonResp(HttpStatusCode.OK,
+                        "{\"files\":[" +
+                        "{\"id\":\"f_run\",\"name\":\"Run.txt\",\"mimeType\":\"text/plain\",\"parents\":[\"f_dir\"],\"size\":\"123\",\"modifiedTime\":\"2026-12-01T00:00:00Z\",\"md5Checksum\":\"abc\"}," +
+                        "{\"id\":\"f_ext_child\",\"name\":\"Shared.txt\",\"mimeType\":\"text/plain\",\"parents\":[\"ext_in_bulk\"],\"size\":\"50\"}" +
+                        "]}");
+                }
+                if (unescaped.Contains("'ext_missing' in parents"))
+                {
+                    shortcutCrawlCalls++;
+                    return JsonResp(HttpStatusCode.OK,
+                        "{\"files\":[{\"id\":\"f_miss_child\",\"name\":\"Remote.txt\",\"mimeType\":\"text/plain\",\"parents\":[\"ext_missing\"],\"size\":\"77\"}]}");
+                }
+                if (unescaped.Contains("'root' in parents"))
+                {
+                    bfsCalls++;
+                    return JsonResp(HttpStatusCode.OK,
+                        "{\"files\":[{\"id\":\"bfs1\",\"name\":\"Bfs.txt\",\"mimeType\":\"text/plain\",\"parents\":[\"root\"],\"size\":\"10\"}]}");
+                }
+                return JsonResp(HttpStatusCode.NotFound, "{\"error\":{\"code\":404,\"message\":\"Not found: " + url + "\"}}");
+            });
+
+            var client = new GoogleDriveApiClient(tokenProvider, new HttpClient(handler), maxRetries: 1, baseRetryDelay: TimeSpan.FromMilliseconds(1));
+            var reports = new List<IndexProgress>();
+            DriveIndex idx = await client.BuildFullIndexAsync("root", new SyncProgress<IndexProgress>(p => reports.Add(p)));
+
+            AssertEqual(2, bulkCalls, "Bulk scan paginated 2 calls");
+            AssertEqual(1, shortcutCrawlCalls, "Missing external shortcut crawled once");
+            AssertEqual(3, idx.FileCount, "3 files indexed (Run, Shared, Remote)");
+
+            DriveIndexEntry e;
+            AssertTrue(idx.TryGetByPath(@"中央西線\Run.txt", out e), "Nested Japanese path reconstructed");
+            AssertTrue(idx.TryGetByPath(@"SharedLine\Shared.txt", out e), "Bulk shortcut target children attached");
+            AssertTrue(idx.TryGetByPath(@"ExternalLink\Remote.txt", out e), "External missing shortcut fallback resolved");
+            AssertTrue(!idx.TryGetByPath("Outside.txt", out e), "Unrelated Drive file excluded");
+            AssertTrue(reports.Any(r => r.PagesFetched == 2 && r.TotalItemsSeen == 6), "Bulk progress reports pages and total items seen");
+
+            // Explicit non-bulk fallback still works
+            DriveIndex bfsIdx = await client.BuildFullIndexAsync("root", useBulkListing: false);
+            AssertEqual(1, bfsCalls, "Explicit BFS fallback called");
+            AssertTrue(bfsIdx.TryGetByPath("Bfs.txt", out e), "BFS fallback indexed Bfs.txt");
+        }
+
+        private static void TestDriveIndexBinaryStoreAndBfs()
+        {
+            string tempDir = Path.Combine(Path.GetTempPath(), "sod_idx_" + Guid.NewGuid().ToString("N"));
+            Directory.CreateDirectory(tempDir);
+            try
+            {
+                var paths = new AppPaths(tempDir);
+                var data = new DriveIndexData
+                {
+                    RootFolderId = "rootXYZ",
+                    StartPageToken = "999",
+                    LastSyncedUtc = "2026-12-26T06:00:00Z",
+                    Entries = new List<DriveIndexEntry>
+                    {
+                        new DriveIndexEntry
+                        {
+                            FileId = "f1", Name = "特急しなの.txt", ParentId = "p1", VirtualPath = @"中央西線\特急しなの.txt",
+                            MimeType = "text/plain", Size = 12345, ModifiedTimeUtc = "2026-12-20T00:00:00Z", Md5Checksum = "deadbeef", ResourceKey = "rkA"
+                        },
+                        new DriveIndexEntry
+                        {
+                            FileId = "sc1", Name = "LinkDir", ParentId = "rootXYZ", VirtualPath = "LinkDir",
+                            MimeType = DriveMimeTypes.Shortcut, ShortcutTargetId = "tgtDir", ShortcutTargetMimeType = DriveMimeTypes.Folder
+                        },
+                        new DriveIndexEntry
+                        {
+                            FileId = "d1", Name = "Map.txt", ParentId = "p1", VirtualPath = @"foo\bar\sub\Map.txt",
+                            MimeType = "text/plain", Size = 10, ModifiedTimeUtc = "2026-01-01T00:00:00Z"
+                        },
+                        new DriveIndexEntry
+                        {
+                            FileId = "d2", Name = "map.txt", ParentId = "p1", VirtualPath = @"foo\bar\sub\map.txt",
+                            MimeType = "text/plain", Size = 20, ModifiedTimeUtc = "2026-05-01T00:00:00Z"
+                        },
+                        new DriveIndexEntry
+                        {
+                            FileId = "sib", Name = "Other.txt", ParentId = "p2", VirtualPath = @"foo\bar2\Other.txt",
+                            MimeType = "text/plain", Size = 30
+                        }
+                    }
+                };
+
+                var original = new DriveIndex(data);
+                var store = new DriveIndexStore(paths.IndexBinaryFile, paths.IndexFile);
+                store.Save(original);
+                AssertTrue(File.Exists(paths.IndexBinaryFile), "index.bin created");
+
+                byte[] magic = File.ReadAllBytes(paths.IndexBinaryFile);
+                AssertEqual((byte)'S', magic[0], "Binary magic byte 0");
+                AssertEqual((byte)'O', magic[1], "Binary magic byte 1");
+                AssertEqual((byte)'D', magic[2], "Binary magic byte 2");
+                AssertEqual((byte)'I', magic[3], "Binary magic byte 3");
+
+                DriveIndex loaded = store.Load();
+                AssertEqual("rootXYZ", loaded.RootFolderId, "RootFolderId round-trip");
+                AssertEqual("999", loaded.StartPageToken, "StartPageToken round-trip");
+                AssertEqual(original.FileCount, loaded.FileCount, "FileCount round-trip");
+                AssertEqual(1, loaded.DuplicateWarnings.Count, "DuplicateWarnings round-trip");
+
+                DriveIndexEntry jp;
+                AssertTrue(loaded.TryGetByPath(@"中央西線\特急しなの.txt", out jp), "Japanese path loaded");
+                AssertEqual("deadbeef", jp.Md5Checksum, "MD5 round-trip");
+                AssertEqual("rkA", jp.ResourceKey, "ResourceKey round-trip");
+
+                DriveIndexEntry sc;
+                AssertTrue(loaded.TryGetByPath("LinkDir", out sc), "Shortcut folder loaded");
+                AssertTrue(sc.IsFolder && sc.IsShortcut, "Shortcut folder flags preserved");
+                AssertEqual("tgtDir", sc.ShortcutTargetId, "ShortcutTargetId preserved");
+
+                // BFS recursive lookup works even without explicit folder entries & enforces sibling boundary
+                IList<DriveIndexEntry> underBar = loaded.GetFilesUnderFolder(@"foo\bar", recursive: true);
+                AssertEqual(1, underBar.Count, "BFS found nested file under foo\\bar without explicit folder entry");
+                AssertEqual(@"foo\bar\sub\map.txt", underBar[0].VirtualPath, "BFS selected winning duplicate entry");
+                AssertNotContainsPath(underBar.Select(x => x.VirtualPath), @"foo\bar2\Other.txt", "BFS respects sibling prefix boundary");
+
+                // Corrupt binary falls back to legacy JSON
+                var jsonStore = new DriveIndexStore(paths.IndexFile);
+                jsonStore.Save(original);
+                File.WriteAllBytes(paths.IndexBinaryFile, new byte[] { 1, 2, 3, 4 });
+                DriveIndex fallback = store.Load();
+                AssertEqual("999", fallback.StartPageToken, "Corrupt binary fell back to legacy JSON");
+
+                // Missing binary loads legacy JSON directly
+                File.Delete(paths.IndexBinaryFile);
+                DriveIndex jsonOnly = store.Load();
+                AssertEqual(original.FileCount, jsonOnly.FileCount, "Missing binary fell back to legacy JSON");
+            }
+            finally
+            {
+                if (Directory.Exists(tempDir)) Directory.Delete(tempDir, true);
+            }
+        }
+
+        private static void TestDriveIndexScaleSmoke()
+        {
+            const int folderCount = 4000;
+            const int filesPerFolder = 24;
+            var entries = new List<DriveIndexEntry>(folderCount * (filesPerFolder + 1));
+
+            for (int f = 0; f < folderCount; f++)
+            {
+                string folderPath = $"Group{f / 100}\\Line{f}";
+                entries.Add(new DriveIndexEntry
+                {
+                    FileId = "dir_" + f,
+                    Name = "Line" + f,
+                    ParentId = "grp_" + (f / 100),
+                    VirtualPath = folderPath,
+                    MimeType = DriveMimeTypes.Folder
+                });
+                for (int i = 0; i < filesPerFolder; i++)
+                {
+                    entries.Add(new DriveIndexEntry
+                    {
+                        FileId = "f_" + f + "_" + i,
+                        Name = "Asset" + i + ".png",
+                        ParentId = "dir_" + f,
+                        VirtualPath = folderPath + "\\Asset" + i + ".png",
+                        MimeType = "image/png",
+                        Size = 1024 + i,
+                        ModifiedTimeUtc = "2026-12-01T00:00:00Z",
+                        Md5Checksum = "0123456789abcdef0123456789abcdef"
+                    });
+                }
+            }
+
+            string tempDir = Path.Combine(Path.GetTempPath(), "sod_scale_" + Guid.NewGuid().ToString("N"));
+            Directory.CreateDirectory(tempDir);
+            try
+            {
+                var paths = new AppPaths(tempDir);
+                var sw = System.Diagnostics.Stopwatch.StartNew();
+                var idx = new DriveIndex(new DriveIndexData { RootFolderId = "root", StartPageToken = "1", Entries = entries });
+                long buildMs = sw.ElapsedMilliseconds;
+
+                sw.Restart();
+                var store = new DriveIndexStore(paths.IndexBinaryFile, paths.IndexFile);
+                store.Save(idx);
+                long saveMs = sw.ElapsedMilliseconds;
+
+                sw.Restart();
+                DriveIndex reloaded = store.Load();
+                long loadMs = sw.ElapsedMilliseconds;
+
+                sw.Restart();
+                IList<DriveIndexEntry> sub = reloaded.GetFilesUnderFolder(@"Group12\Line1234", recursive: true);
+                long bfsMs = sw.ElapsedMilliseconds;
+
+                long fileBytes = new FileInfo(paths.IndexBinaryFile).Length;
+                Console.WriteLine($"    [PERF] 100k items: build={buildMs}ms, save={saveMs}ms ({fileBytes / (1024.0 * 1024.0):0.0}MB), load={loadMs}ms, bfs={bfsMs}ms");
+
+                AssertEqual(folderCount * filesPerFolder, reloaded.FileCount, "100k FileCount exact");
+                AssertEqual(filesPerFolder, sub.Count, "100k BFS exact");
+                AssertTrue(saveMs < 10000 && loadMs < 10000 && bfsMs < 500, "100k binary save/load/BFS stay fast");
+            }
+            finally
+            {
+                if (Directory.Exists(tempDir)) Directory.Delete(tempDir, true);
+            }
+        }
+
+        private sealed class SyncProgress<T> : IProgress<T>
+        {
+            private readonly Action<T> _callback;
+            public SyncProgress(Action<T> callback) { _callback = callback; }
+            public void Report(T value) { _callback(value); }
         }
 
         private static async Task TestOrchestratorEndToEnd()

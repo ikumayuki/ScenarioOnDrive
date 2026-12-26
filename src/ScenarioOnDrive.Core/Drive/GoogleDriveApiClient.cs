@@ -34,19 +34,23 @@ namespace ScenarioOnDrive.Core.Drive
     {
         public int FoldersScanned { get; set; }
         public int ItemsIndexed { get; set; }
+        public int PagesFetched { get; set; }
+        public int TotalItemsSeen { get; set; }
+        public string Phase { get; set; } = string.Empty;
         public string CurrentFolderPath { get; set; } = string.Empty;
     }
 
     /// <summary>
     /// Lightweight Google Drive API v3 client using pure BCL HttpClient and DataContractJsonSerializer.
     /// Includes shared-drive flags, trashed=false filtering, pagination, shortcut tracking,
-    /// incremental changes.list sync, bounded retry with exponential backoff + jitter,
+    /// fast bulk indexing, incremental changes.list sync, bounded retry with exponential backoff + jitter,
     /// abuse-warning detection, quota detection, and atomic .part file downloads with MD5 verification.
     /// </summary>
     public sealed class GoogleDriveApiClient : IDriveContentReader
     {
         private const string BaseApiUrl = "https://www.googleapis.com/drive/v3";
         private const string ListFields = "nextPageToken,files(id,name,mimeType,parents,size,modifiedTime,md5Checksum,trashed,resourceKey,shortcutDetails(targetId,targetMimeType))";
+        private const string BulkListFields = "nextPageToken,incompleteSearch,files(id,name,mimeType,parents,size,modifiedTime,md5Checksum,resourceKey,shortcutDetails(targetId,targetMimeType))";
         private const string SingleFileFields = "id,name,mimeType,parents,size,modifiedTime,md5Checksum,trashed,resourceKey,shortcutDetails(targetId,targetMimeType)";
         private const string ChangesFields = "nextPageToken,newStartPageToken,changes(fileId,removed,file(id,name,mimeType,parents,size,modifiedTime,md5Checksum,trashed,resourceKey,shortcutDetails(targetId,targetMimeType)))";
 
@@ -65,7 +69,10 @@ namespace ScenarioOnDrive.Core.Drive
             TimeSpan? baseRetryDelay = null)
         {
             _tokenProvider = tokenProvider ?? throw new ArgumentNullException(nameof(tokenProvider));
-            _http = httpClient ?? new HttpClient();
+            _http = httpClient ?? new HttpClient(new HttpClientHandler
+            {
+                AutomaticDecompression = DecompressionMethods.GZip | DecompressionMethods.Deflate
+            });
             _logger = logger ?? NullLogger.Instance;
             _maxRetries = Math.Max(0, maxRetries);
             _baseRetryDelay = baseRetryDelay ?? TimeSpan.FromMilliseconds(400);
@@ -89,8 +96,17 @@ namespace ScenarioOnDrive.Core.Drive
             return resp?.StartPageToken ?? string.Empty;
         }
 
-        public async Task<DriveIndex> BuildFullIndexAsync(
+        public Task<DriveIndex> BuildFullIndexAsync(
             string rootFolderId,
+            IProgress<IndexProgress> progress = null,
+            CancellationToken cancellationToken = default(CancellationToken))
+        {
+            return BuildFullIndexAsync(rootFolderId, useBulkListing: true, progress: progress, cancellationToken: cancellationToken);
+        }
+
+        public Task<DriveIndex> BuildFullIndexAsync(
+            string rootFolderId,
+            bool useBulkListing,
             IProgress<IndexProgress> progress = null,
             CancellationToken cancellationToken = default(CancellationToken))
         {
@@ -98,9 +114,242 @@ namespace ScenarioOnDrive.Core.Drive
             {
                 throw new ArgumentException("Root folder ID must not be empty.", nameof(rootFolderId));
             }
+            return useBulkListing
+                ? BuildFullIndexBulkAsync(rootFolderId, progress, cancellationToken)
+                : BuildFullIndexByFolderBfsAsync(rootFolderId, progress, cancellationToken);
+        }
 
+        private async Task<DriveIndex> BuildFullIndexBulkAsync(
+            string rootFolderId,
+            IProgress<IndexProgress> progress,
+            CancellationToken cancellationToken)
+        {
+            string startPageToken = await GetStartPageTokenAsync(cancellationToken).ConfigureAwait(false);
+
+            var childrenByParentId = new Dictionary<string, List<DriveIndexEntry>>(StringComparer.OrdinalIgnoreCase);
+            var mimeIntern = new Dictionary<string, string>(StringComparer.Ordinal);
+            string encodedQuery = Uri.EscapeDataString("trashed = false");
+            string encodedFields = Uri.EscapeDataString(BulkListFields);
+            string pageToken = null;
+            int pagesFetched = 0;
+            int totalItemsSeen = 0;
+            bool warnedIncomplete = false;
+
+            do
+            {
+                cancellationToken.ThrowIfCancellationRequested();
+                var url = new StringBuilder();
+                url.Append(BaseApiUrl).Append("/files?q=").Append(encodedQuery);
+                url.Append("&spaces=drive&pageSize=1000");
+                url.Append("&fields=").Append(encodedFields);
+                url.Append("&supportsAllDrives=true&includeItemsFromAllDrives=true");
+                if (!string.IsNullOrEmpty(pageToken))
+                {
+                    url.Append("&pageToken=").Append(Uri.EscapeDataString(pageToken));
+                }
+
+                byte[] bodyBytes = await SendGetBytesWithRetryAsync(url.ToString(), null, cancellationToken).ConfigureAwait(false);
+                DriveFileListResponse resp;
+                using (var ms = new MemoryStream(bodyBytes, writable: false))
+                {
+                    resp = JsonFileStore.DeserializeFromStream<DriveFileListResponse>(ms);
+                }
+                pagesFetched++;
+
+                if (resp != null && resp.IncompleteSearch && !warnedIncomplete)
+                {
+                    warnedIncomplete = true;
+                    _logger.Warn("Google Drive API returned incompleteSearch=true during bulk listing; some items may be missing.");
+                }
+
+                if (resp?.Files != null)
+                {
+                    List<DriveFileDto> files = resp.Files;
+                    for (int i = 0; i < files.Count; i++)
+                    {
+                        DriveFileDto dto = files[i];
+                        if (dto == null || dto.Trashed || string.IsNullOrEmpty(dto.Id))
+                        {
+                            continue;
+                        }
+                        if (dto.Parents == null || dto.Parents.Count == 0 || string.IsNullOrEmpty(dto.Parents[0]))
+                        {
+                            continue;
+                        }
+
+                        string parentId = dto.Parents[0];
+                        DriveIndexEntry entry = ToIndexEntry(dto, parentId, string.Empty, mimeIntern);
+                        List<DriveIndexEntry> list;
+                        if (!childrenByParentId.TryGetValue(parentId, out list))
+                        {
+                            list = new List<DriveIndexEntry>();
+                            childrenByParentId[parentId] = list;
+                        }
+                        list.Add(entry);
+                        totalItemsSeen++;
+                    }
+                }
+
+                pageToken = resp?.NextPageToken;
+
+                progress?.Report(new IndexProgress
+                {
+                    Phase = "メタデータ一括取得中",
+                    PagesFetched = pagesFetched,
+                    TotalItemsSeen = totalItemsSeen,
+                    ItemsIndexed = totalItemsSeen,
+                    CurrentFolderPath = $"{pagesFetched} ページ目完了"
+                });
+            }
+            while (!string.IsNullOrEmpty(pageToken));
+
+            var kept = new List<DriveIndexEntry>(Math.Min(totalItemsSeen, 524288));
+            var queue = new Queue<Tuple<string, string>>();
+            var visitedFolders = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+            var missingShortcutFolders = new List<Tuple<string, string>>();
+
+            queue.Enqueue(Tuple.Create(rootFolderId, string.Empty));
+            visitedFolders.Add(rootFolderId);
+
+            int foldersScanned = 0;
+            while (queue.Count > 0)
+            {
+                cancellationToken.ThrowIfCancellationRequested();
+                Tuple<string, string> current = queue.Dequeue();
+                string folderId = current.Item1;
+                string folderPath = current.Item2;
+                foldersScanned++;
+
+                if (progress != null && (foldersScanned == 1 || foldersScanned % 500 == 0))
+                {
+                    progress.Report(new IndexProgress
+                    {
+                        Phase = "フォルダ階層構築中",
+                        FoldersScanned = foldersScanned,
+                        PagesFetched = pagesFetched,
+                        TotalItemsSeen = totalItemsSeen,
+                        ItemsIndexed = kept.Count,
+                        CurrentFolderPath = folderPath
+                    });
+                }
+
+                List<DriveIndexEntry> children;
+                if (!childrenByParentId.TryGetValue(folderId, out children))
+                {
+                    continue;
+                }
+
+                for (int i = 0; i < children.Count; i++)
+                {
+                    DriveIndexEntry child = children[i];
+                    string safeName = BvePathNormalizer.SanitizeSegmentForWindows(child.Name);
+                    string childPath = string.IsNullOrEmpty(folderPath) ? safeName : folderPath + "\\" + safeName;
+                    child.VirtualPath = childPath;
+                    kept.Add(child);
+
+                    if (child.IsFolder)
+                    {
+                        string nextFolderId = child.EffectiveFileId;
+                        if (visitedFolders.Add(nextFolderId))
+                        {
+                            if (childrenByParentId.ContainsKey(nextFolderId))
+                            {
+                                queue.Enqueue(Tuple.Create(nextFolderId, childPath));
+                            }
+                            else if (child.IsShortcut)
+                            {
+                                missingShortcutFolders.Add(Tuple.Create(nextFolderId, childPath));
+                            }
+                        }
+                        else
+                        {
+                            _logger.Warn("Skipping circular folder/shortcut reference: " + childPath);
+                        }
+                    }
+                }
+            }
+
+            // Release bulk lookup map promptly before any shortcut fallback crawl or index construction.
+            childrenByParentId.Clear();
+            childrenByParentId = null;
+
+            if (missingShortcutFolders.Count > 0)
+            {
+                var knownIds = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+                for (int i = 0; i < kept.Count; i++)
+                {
+                    knownIds.Add(kept[i].FileId);
+                }
+
+                var shortcutQueue = new Queue<Tuple<string, string>>(missingShortcutFolders);
+                while (shortcutQueue.Count > 0)
+                {
+                    cancellationToken.ThrowIfCancellationRequested();
+                    Tuple<string, string> current = shortcutQueue.Dequeue();
+                    string folderId = current.Item1;
+                    string folderPath = current.Item2;
+                    foldersScanned++;
+
+                    progress?.Report(new IndexProgress
+                    {
+                        Phase = "ショートカット先取得中",
+                        FoldersScanned = foldersScanned,
+                        PagesFetched = pagesFetched,
+                        TotalItemsSeen = totalItemsSeen,
+                        ItemsIndexed = kept.Count,
+                        CurrentFolderPath = folderPath
+                    });
+
+                    IList<DriveFileDto> children = await ListChildrenAsync(folderId, cancellationToken).ConfigureAwait(false);
+                    for (int i = 0; i < children.Count; i++)
+                    {
+                        DriveFileDto dto = children[i];
+                        if (dto == null || dto.Trashed || string.IsNullOrEmpty(dto.Id))
+                        {
+                            continue;
+                        }
+                        string safeName = BvePathNormalizer.SanitizeSegmentForWindows(dto.Name);
+                        string childPath = string.IsNullOrEmpty(folderPath) ? safeName : folderPath + "\\" + safeName;
+                        DriveIndexEntry entry = ToIndexEntry(dto, folderId, childPath, mimeIntern);
+                        if (knownIds.Add(entry.FileId))
+                        {
+                            kept.Add(entry);
+                        }
+                        if (entry.IsFolder)
+                        {
+                            string nextFolderId = entry.EffectiveFileId;
+                            if (visitedFolders.Add(nextFolderId))
+                            {
+                                shortcutQueue.Enqueue(Tuple.Create(nextFolderId, childPath));
+                            }
+                        }
+                    }
+                }
+            }
+
+            if (kept.Count == 0 && totalItemsSeen > 0)
+            {
+                _logger.Warn($"Bulk scan fetched {totalItemsSeen} items, but 0 items were under rootFolderId '{rootFolderId}'.");
+            }
+
+            var data = new DriveIndexData
+            {
+                RootFolderId = rootFolderId,
+                StartPageToken = startPageToken,
+                LastSyncedUtc = DateTimeOffset.UtcNow.ToString("o"),
+                Entries = kept
+            };
+            return new DriveIndex(data);
+        }
+
+        private async Task<DriveIndex> BuildFullIndexByFolderBfsAsync(
+            string rootFolderId,
+            IProgress<IndexProgress> progress,
+            CancellationToken cancellationToken)
+        {
             string startPageToken = await GetStartPageTokenAsync(cancellationToken).ConfigureAwait(false);
             var entries = new List<DriveIndexEntry>();
+            var mimeIntern = new Dictionary<string, string>(StringComparer.Ordinal);
             var queue = new Queue<Tuple<string, string, string>>(); // (folderId, virtualPath, resourceKey)
             var visitedFolders = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
 
@@ -119,6 +368,7 @@ namespace ScenarioOnDrive.Core.Drive
 
                 progress?.Report(new IndexProgress
                 {
+                    Phase = "フォルダ走査中",
                     FoldersScanned = foldersScanned,
                     ItemsIndexed = entries.Count,
                     CurrentFolderPath = folderVirtualPath
@@ -137,7 +387,7 @@ namespace ScenarioOnDrive.Core.Drive
                         ? safeName
                         : folderVirtualPath + "\\" + safeName;
 
-                    DriveIndexEntry entry = ToIndexEntry(dto, folderId, childPath);
+                    DriveIndexEntry entry = ToIndexEntry(dto, folderId, childPath, mimeIntern);
                     entries.Add(entry);
 
                     if (entry.IsFolder)
@@ -206,9 +456,13 @@ namespace ScenarioOnDrive.Core.Drive
                 return await BuildFullIndexAsync(existingIndex.RootFolderId, progress, cancellationToken).ConfigureAwait(false);
             }
 
-            var byId = new Dictionary<string, DriveIndexEntry>(StringComparer.OrdinalIgnoreCase);
+            var byId = new Dictionary<string, DriveIndexEntry>(existingIndex.Data.Entries.Count + changes.Count, StringComparer.OrdinalIgnoreCase);
+            var mimeIntern = new Dictionary<string, string>(StringComparer.Ordinal);
             foreach (DriveIndexEntry entry in existingIndex.Data.Entries)
             {
+                if (entry == null || string.IsNullOrEmpty(entry.FileId)) continue;
+                entry.MimeType = InternString(entry.MimeType, mimeIntern);
+                entry.ShortcutTargetMimeType = InternString(entry.ShortcutTargetMimeType, mimeIntern);
                 byId[entry.FileId] = entry;
             }
 
@@ -228,19 +482,19 @@ namespace ScenarioOnDrive.Core.Drive
                 DriveIndexEntry existing;
                 if (byId.TryGetValue(f.Id, out existing))
                 {
-                    existing.Name = f.Name;
+                    existing.Name = f.Name ?? string.Empty;
                     existing.ParentId = parentId;
-                    existing.MimeType = f.MimeType;
+                    existing.MimeType = InternString(f.MimeType, mimeIntern);
                     existing.Size = ParseSize(f.Size);
                     existing.ModifiedTimeUtc = f.ModifiedTime ?? string.Empty;
                     existing.Md5Checksum = f.Md5Checksum ?? string.Empty;
                     existing.ResourceKey = f.ResourceKey ?? string.Empty;
                     existing.ShortcutTargetId = f.ShortcutDetails?.TargetId ?? string.Empty;
-                    existing.ShortcutTargetMimeType = f.ShortcutDetails?.TargetMimeType ?? string.Empty;
+                    existing.ShortcutTargetMimeType = InternString(f.ShortcutDetails?.TargetMimeType, mimeIntern);
                 }
                 else
                 {
-                    DriveIndexEntry added = ToIndexEntry(f, parentId, string.Empty);
+                    DriveIndexEntry added = ToIndexEntry(f, parentId, string.Empty, mimeIntern);
                     byId[f.Id] = added;
                     if (added.IsFolder)
                     {
@@ -249,68 +503,100 @@ namespace ScenarioOnDrive.Core.Drive
                 }
             }
 
-            // Alias shortcut target folder IDs to shortcut entries so children listed under targetId stay connected.
-            var parentLookup = new Dictionary<string, DriveIndexEntry>(byId, StringComparer.OrdinalIgnoreCase);
+            var childrenByParentId = new Dictionary<string, List<DriveIndexEntry>>(Math.Max(16, byId.Count / 16), StringComparer.OrdinalIgnoreCase);
             foreach (DriveIndexEntry entry in byId.Values)
             {
-                if (entry.IsShortcut && entry.IsFolder &&
-                    !string.IsNullOrEmpty(entry.ShortcutTargetId) &&
-                    !parentLookup.ContainsKey(entry.ShortcutTargetId))
+                if (string.IsNullOrEmpty(entry.ParentId)) continue;
+                List<DriveIndexEntry> list;
+                if (!childrenByParentId.TryGetValue(entry.ParentId, out list))
                 {
-                    parentLookup[entry.ShortcutTargetId] = entry;
+                    list = new List<DriveIndexEntry>();
+                    childrenByParentId[entry.ParentId] = list;
                 }
+                list.Add(entry);
             }
 
-            // Recompute virtual paths anchored at RootFolderId; drop orphaned items outside root.
-            var kept = new List<DriveIndexEntry>();
+            // Recompute virtual paths via BFS anchored at RootFolderId; drop orphaned items outside root.
             string rootId = existingIndex.RootFolderId;
-            var pathCache = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase);
-            pathCache[rootId] = string.Empty;
+            var kept = new List<DriveIndexEntry>(byId.Count);
+            var folderPaths = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase);
+            var queue = new Queue<Tuple<string, string>>();
+            var visitedFolders = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
 
-            foreach (DriveIndexEntry entry in byId.Values)
+            folderPaths[rootId] = string.Empty;
+            visitedFolders.Add(rootId);
+            queue.Enqueue(Tuple.Create(rootId, string.Empty));
+
+            while (queue.Count > 0)
             {
-                var visiting = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
-                string resolvedPath;
-                if (TryBuildPathFromParents(entry.FileId, parentLookup, pathCache, visiting, out resolvedPath) && !string.IsNullOrEmpty(resolvedPath))
+                cancellationToken.ThrowIfCancellationRequested();
+                Tuple<string, string> cur = queue.Dequeue();
+                List<DriveIndexEntry> children;
+                if (!childrenByParentId.TryGetValue(cur.Item1, out children))
                 {
-                    entry.VirtualPath = resolvedPath;
-                    kept.Add(entry);
+                    continue;
+                }
+
+                for (int i = 0; i < children.Count; i++)
+                {
+                    DriveIndexEntry child = children[i];
+                    string safeName = BvePathNormalizer.SanitizeSegmentForWindows(child.Name);
+                    string childPath = string.IsNullOrEmpty(cur.Item2) ? safeName : cur.Item2 + "\\" + safeName;
+                    child.VirtualPath = childPath;
+                    kept.Add(child);
+
+                    if (child.IsFolder)
+                    {
+                        folderPaths[child.FileId] = childPath;
+                        string nextFolderId = child.EffectiveFileId;
+                        if (visitedFolders.Add(nextFolderId))
+                        {
+                            folderPaths[nextFolderId] = childPath;
+                            queue.Enqueue(Tuple.Create(nextFolderId, childPath));
+                        }
+                    }
                 }
             }
 
             // If a folder moved into the root from outside, recursively crawl its subtree via BFS.
-            var knownIds = new HashSet<string>(kept.Select(e => e.FileId), StringComparer.OrdinalIgnoreCase);
-            var folderQueue = new Queue<Tuple<string, string>>();
-            var visitedCrawl = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
-            foreach (string movedFolderId in newlyAddedFolders)
+            if (newlyAddedFolders.Count > 0)
             {
-                DriveIndexEntry folderEntry;
-                if (!parentLookup.TryGetValue(movedFolderId, out folderEntry)) continue;
-                string folderPath;
-                if (!pathCache.TryGetValue(folderEntry.FileId, out folderPath) || string.IsNullOrEmpty(folderPath)) continue;
-                if (visitedCrawl.Add(movedFolderId))
+                var knownIds = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+                for (int i = 0; i < kept.Count; i++)
                 {
-                    folderQueue.Enqueue(Tuple.Create(movedFolderId, folderPath));
+                    knownIds.Add(kept[i].FileId);
                 }
-            }
 
-            while (folderQueue.Count > 0)
-            {
-                cancellationToken.ThrowIfCancellationRequested();
-                Tuple<string, string> cur = folderQueue.Dequeue();
-                IList<DriveFileDto> children = await ListChildrenAsync(cur.Item1, cancellationToken).ConfigureAwait(false);
-                foreach (DriveFileDto child in children)
+                var folderQueue = new Queue<Tuple<string, string>>();
+                var visitedCrawl = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+                foreach (string movedFolderId in newlyAddedFolders)
                 {
-                    if (child == null || child.Trashed || string.IsNullOrEmpty(child.Id)) continue;
-                    string childPath = cur.Item2 + "\\" + BvePathNormalizer.SanitizeSegmentForWindows(child.Name);
-                    DriveIndexEntry childEntry = ToIndexEntry(child, cur.Item1, childPath);
-                    if (knownIds.Add(child.Id))
+                    string folderPath;
+                    if (!folderPaths.TryGetValue(movedFolderId, out folderPath) || string.IsNullOrEmpty(folderPath)) continue;
+                    if (visitedCrawl.Add(movedFolderId))
                     {
-                        kept.Add(childEntry);
+                        folderQueue.Enqueue(Tuple.Create(movedFolderId, folderPath));
                     }
-                    if (childEntry.IsFolder && visitedCrawl.Add(childEntry.EffectiveFileId))
+                }
+
+                while (folderQueue.Count > 0)
+                {
+                    cancellationToken.ThrowIfCancellationRequested();
+                    Tuple<string, string> cur = folderQueue.Dequeue();
+                    IList<DriveFileDto> children = await ListChildrenAsync(cur.Item1, cancellationToken).ConfigureAwait(false);
+                    foreach (DriveFileDto child in children)
                     {
-                        folderQueue.Enqueue(Tuple.Create(childEntry.EffectiveFileId, childPath));
+                        if (child == null || child.Trashed || string.IsNullOrEmpty(child.Id)) continue;
+                        string childPath = cur.Item2 + "\\" + BvePathNormalizer.SanitizeSegmentForWindows(child.Name);
+                        DriveIndexEntry childEntry = ToIndexEntry(child, cur.Item1, childPath, mimeIntern);
+                        if (knownIds.Add(child.Id))
+                        {
+                            kept.Add(childEntry);
+                        }
+                        if (childEntry.IsFolder && visitedCrawl.Add(childEntry.EffectiveFileId))
+                        {
+                            folderQueue.Enqueue(Tuple.Create(childEntry.EffectiveFileId, childPath));
+                        }
                     }
                 }
             }
@@ -495,6 +781,12 @@ namespace ScenarioOnDrive.Core.Drive
 
         private async Task<string> SendGetStringWithRetryAsync(string url, string resourceKeyHeader, CancellationToken cancellationToken)
         {
+            byte[] bytes = await SendGetBytesWithRetryAsync(url, resourceKeyHeader, cancellationToken).ConfigureAwait(false);
+            return Encoding.UTF8.GetString(bytes);
+        }
+
+        private async Task<byte[]> SendGetBytesWithRetryAsync(string url, string resourceKeyHeader, CancellationToken cancellationToken)
+        {
             for (int attempt = 0; ; attempt++)
             {
                 cancellationToken.ThrowIfCancellationRequested();
@@ -512,12 +804,13 @@ namespace ScenarioOnDrive.Core.Drive
 
                         using (HttpResponseMessage response = await _http.SendAsync(request, cancellationToken).ConfigureAwait(false))
                         {
-                            string body = await response.Content.ReadAsStringAsync().ConfigureAwait(false);
+                            byte[] bodyBytes = await response.Content.ReadAsByteArrayAsync().ConfigureAwait(false);
                             if (response.IsSuccessStatusCode)
                             {
-                                return body;
+                                return bodyBytes;
                             }
 
+                            string body = Encoding.UTF8.GetString(bodyBytes);
                             DriveApiException apiEx = ParseError((int)response.StatusCode, body, null);
                             if (!ShouldRetry(apiEx.StatusCode, apiEx.Reason) || attempt >= _maxRetries)
                             {
@@ -605,7 +898,11 @@ namespace ScenarioOnDrive.Core.Drive
             return Task.Delay(ms, cancellationToken);
         }
 
-        private static DriveIndexEntry ToIndexEntry(DriveFileDto dto, string parentId, string virtualPath)
+        private static DriveIndexEntry ToIndexEntry(
+            DriveFileDto dto,
+            string parentId,
+            string virtualPath,
+            Dictionary<string, string> mimeIntern)
         {
             return new DriveIndexEntry
             {
@@ -613,51 +910,29 @@ namespace ScenarioOnDrive.Core.Drive
                 Name = dto.Name ?? string.Empty,
                 ParentId = parentId ?? string.Empty,
                 VirtualPath = virtualPath ?? string.Empty,
-                MimeType = dto.MimeType ?? string.Empty,
+                MimeType = InternString(dto.MimeType, mimeIntern),
                 Size = ParseSize(dto.Size),
                 ModifiedTimeUtc = dto.ModifiedTime ?? string.Empty,
                 Md5Checksum = dto.Md5Checksum ?? string.Empty,
                 ResourceKey = dto.ResourceKey ?? string.Empty,
                 ShortcutTargetId = dto.ShortcutDetails?.TargetId ?? string.Empty,
-                ShortcutTargetMimeType = dto.ShortcutDetails?.TargetMimeType ?? string.Empty
+                ShortcutTargetMimeType = InternString(dto.ShortcutDetails?.TargetMimeType, mimeIntern)
             };
         }
 
-        private static bool TryBuildPathFromParents(
-            string fileId,
-            Dictionary<string, DriveIndexEntry> byId,
-            Dictionary<string, string> pathCache,
-            HashSet<string> visiting,
-            out string path)
+        private static string InternString(string value, Dictionary<string, string> internPool)
         {
-            if (pathCache.TryGetValue(fileId, out path))
+            if (string.IsNullOrEmpty(value))
             {
-                return true;
+                return string.Empty;
             }
-            if (!visiting.Add(fileId))
+            string existing;
+            if (internPool.TryGetValue(value, out existing))
             {
-                path = null;
-                return false;
+                return existing;
             }
-
-            DriveIndexEntry entry;
-            if (!byId.TryGetValue(fileId, out entry) || string.IsNullOrEmpty(entry.ParentId))
-            {
-                path = null;
-                return false;
-            }
-
-            string parentPath;
-            if (!TryBuildPathFromParents(entry.ParentId, byId, pathCache, visiting, out parentPath))
-            {
-                path = null;
-                return false;
-            }
-
-            string safeName = BvePathNormalizer.SanitizeSegmentForWindows(entry.Name);
-            path = string.IsNullOrEmpty(parentPath) ? safeName : parentPath + "\\" + safeName;
-            pathCache[fileId] = path;
-            return true;
+            internPool[value] = value;
+            return value;
         }
 
         private static string BuildResourceKeyHeader(string fileId, string resourceKey)
