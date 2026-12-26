@@ -25,7 +25,7 @@ namespace ScenarioOnDrive.Core.Text
     public static class BveEncodingDetector
     {
         private static readonly Regex HeaderEncodingRegex = new Regex(
-            @"^\s*BveTs\s+[^:\r\n]+:\s*([A-Za-z0-9_\-]+)\s*$",
+            @"^\s*BveTs\s+[^:\r\n]+:\s*([A-Za-z0-9_\-]+)(?:[,\s#;].*)?$",
             RegexOptions.IgnoreCase | RegexOptions.Compiled);
 
         private static readonly UTF8Encoding StrictUtf8 = new UTF8Encoding(false, true);

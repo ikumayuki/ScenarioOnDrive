@@ -205,6 +205,10 @@ namespace ScenarioOnDrive.Core.Paths
         public static string GetExtension(string virtualPath)
         {
             string fileName = GetFileName(virtualPath);
+            if (fileName != "." && fileName != "..")
+            {
+                fileName = fileName.TrimEnd('.', ' ');
+            }
             int dot = fileName.LastIndexOf('.');
             return dot < 0 ? string.Empty : fileName.Substring(dot).ToLowerInvariant();
         }

@@ -836,6 +836,26 @@ namespace ScenarioOnDrive.Tests
             AssertContainsPath(soundPaths, "DoorOpn_y.wav", "Spaced key Open Right");
             AssertContainsPath(soundPaths, "DoorCls_u1.wav", "Spaced key Close Left");
             AssertContainsPath(soundPaths, "DoorCls_y.wav", "Spaced key Close Right");
+
+            // 8. Excel-saved CSV header with trailing commas (:shift_jis,,,,,,), GetExtension trailing dots, per-vehicle BveEX XML
+            byte[] csvHeaderBytes = Encoding.ASCII.GetBytes("BveTs Station List 2.00:shift_jis,,,,,,,,,,,,\r\nKK34,Station");
+            DecodedText csvDecoded = BveEncodingDetector.Decode(csvHeaderBytes);
+            AssertEqual("shift_jis", csvDecoded.EncodingName, "Header encoding with trailing commas matched Stage 2");
+
+            AssertEqual(".png", BvePathNormalizer.GetExtension("prs_low.png."), "GetExtension strips trailing dot");
+            AssertEqual(".x", BvePathNormalizer.GetExtension(@"Models\m.x. "), "GetExtension strips trailing dot and space");
+
+            addBytes("perveh_xml", @"Scenarios\Trains\607\607.VehiclePluginUsing.xml", Encoding.UTF8.GetBytes(
+                "<?xml version=\"1.0\" encoding=\"utf-8\"?><BveExPluginUsing><Assembly Path=\"BveExPlugins\\PerVehicle.dll\" /></BveExPluginUsing>"));
+            addBytes("perveh_dll", @"Scenarios\Trains\607\BveExPlugins\PerVehicle.dll", new byte[] { 7 });
+            var perVehIdx = new DriveIndex(new DriveIndexData { RootFolderId = "root", Entries = entries });
+            var perVehResolver = new DependencyResolver(perVehIdx, new MemoryContentReader(files));
+            DriveIndexEntry scEntry2;
+            perVehIdx.TryGetByPath(@"Scenarios\Run.txt", out scEntry2);
+            var perVehRes = await perVehResolver.ResolveAsync(scEntry2, new DependencyResolverOptions { Is64BitTarget = true });
+            var perVehPaths = perVehRes.PlannedFiles.Select(f => f.VirtualPath).ToList();
+            AssertContainsPath(perVehPaths, @"Scenarios\Trains\607\607.VehiclePluginUsing.xml", "Per-vehicle VehiclePluginUsing.xml discovered");
+            AssertContainsPath(perVehPaths, @"Scenarios\Trains\607\BveExPlugins\PerVehicle.dll", "Per-vehicle BveEX DLL resolved");
         }
 
         private sealed class DelayedMemoryContentReader : IDriveContentReader

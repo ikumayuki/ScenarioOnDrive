@@ -605,8 +605,10 @@ namespace ScenarioOnDrive.Core.Parser
             }
 
             string vehDir = BvePathNormalizer.GetDirectoryName(vehEntry.VirtualPath);
+            string vehStem = BvePathNormalizer.GetFileNameWithoutExtension(vehEntry.VirtualPath);
             string[] xmlCandidates =
             {
+                BvePathNormalizer.Combine(vehDir, vehStem + ".VehiclePluginUsing.xml"),
                 BvePathNormalizer.Combine(vehDir, "VehiclePluginUsing.xml"),
                 BvePathNormalizer.Combine(vehDir, "BveExPlugins\\VehiclePluginUsing.xml"),
                 BvePathNormalizer.Combine(vehDir, "AtsExPlugins\\VehiclePluginUsing.xml")
