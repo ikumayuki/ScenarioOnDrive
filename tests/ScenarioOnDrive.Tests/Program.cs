@@ -561,7 +561,30 @@ namespace ScenarioOnDrive.Tests
 
             addText("veh", @"Scenarios\Trains\607\607-1.txt",
                 "BveTs Vehicle 2.00\n" +
+                "PerformanceCurve = ..\\Notch\\607\\Notch.txt\n" +
                 "MotorNoise = ..\\MotorNoise\\607\\MotorNoise.txt\n");
+            addText("notch", @"Scenarios\Trains\Notch\607\Notch.txt",
+                "[Power]\n" +
+                "Params = Power\\Params.csv\n" +
+                "Force = Power\\Force.csv\n" +
+                "MaxForce = Power\\ForceMax.csv\n" +
+                "Current = Power\\Current.csv\n" +
+                "MaxCurrent = Power\\CurrentMax.csv\n" +
+                "NoLoadCurrent = Power\\Current0.csv\n" +
+                "[Brake]\n" +
+                "Params = Brake\\Params.csv\n" +
+                "Force = Brake\\Force.csv\n" +
+                "MaxForce = Brake\\ForceMax.csv\n" +
+                "Current = Brake\\Current.csv\n" +
+                "MaxCurrent = Brake\\CurrentMax.csv\n" +
+                "NoLoadCurrent = Brake\\Current0.csv\n");
+            foreach (string side in new[] { "Power", "Brake" })
+            {
+                foreach (string fn in new[] { "Params.csv", "Force.csv", "ForceMax.csv", "Current.csv", "CurrentMax.csv", "Current0.csv" })
+                {
+                    addText($"n_{side}_{fn}", $@"Scenarios\Trains\Notch\607\{side}\{fn}", "BveTs Vehicle Performance Table 2.01\n");
+                }
+            }
             addText("mn", @"Scenarios\Trains\MotorNoise\607\MotorNoise.txt",
                 "[Power]\nVolume = PowerVol.csv\nFrequency = PowerFreq.csv\n[Brake]\nVolume = BrakeVol.csv\nFrequency = BrakeFreq.csv\n");
             addText("pv", @"Scenarios\Trains\MotorNoise\607\PowerVol.csv", "Bvets Motor Noise Table 1.00\n");
@@ -631,6 +654,14 @@ namespace ScenarioOnDrive.Tests
             var res = await resolver.ResolveAsync(scEntry, new DependencyResolverOptions());
             var paths = res.PlannedFiles.Select(f => f.VirtualPath).ToList();
 
+            AssertContainsPath(paths, @"Scenarios\Trains\Notch\607\Notch.txt", "Notch.txt resolved");
+            foreach (string side in new[] { "Power", "Brake" })
+            {
+                foreach (string fn in new[] { "Params.csv", "Force.csv", "ForceMax.csv", "Current.csv", "CurrentMax.csv", "Current0.csv" })
+                {
+                    AssertContainsPath(paths, $@"Scenarios\Trains\Notch\607\{side}\{fn}", $"{side}\\{fn} resolved");
+                }
+            }
             AssertContainsPath(paths, @"Scenarios\Trains\MotorNoise\607\MotorNoise.txt", "MotorNoise.txt resolved");
             AssertContainsPath(paths, @"Scenarios\Trains\MotorNoise\607\PowerVol.csv", "PowerVol.csv resolved");
             AssertContainsPath(paths, @"Scenarios\Trains\MotorNoise\607\PowerFreq.csv", "PowerFreq.csv resolved");

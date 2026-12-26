@@ -559,8 +559,15 @@ namespace ScenarioOnDrive.Core.Parser
             byte[] bytes = await ReadAndCacheAsync(vehEntry, result, state, cancellationToken).ConfigureAwait(false);
             ParsedVehicleFile veh = BveReferenceParser.ParseVehicle(BveEncodingDetector.Decode(bytes).Text);
 
+            var perfEntries = new List<DriveIndexEntry>();
             foreach (string rel in veh.PerformanceCurves)
-                TryAddRelative(vehEntry.VirtualPath, rel, "Vehicle.PerformanceCurve", addFile, result);
+            {
+                DriveIndexEntry perfEntry;
+                if (TryResolveEntry(vehEntry.VirtualPath, rel, "Vehicle.PerformanceCurve", result, out perfEntry))
+                {
+                    perfEntries.Add(perfEntry);
+                }
+            }
             foreach (string rel in veh.Parameters)
                 TryAddRelative(vehEntry.VirtualPath, rel, "Vehicle.Parameters", addFile, result);
 
@@ -611,7 +618,8 @@ namespace ScenarioOnDrive.Core.Parser
                 }
             }
 
-            var vehBatch = new List<DriveIndexEntry>(panelEntries.Count + soundEntries.Count + motorNoiseEntries.Count + xmlEntries.Count);
+            var vehBatch = new List<DriveIndexEntry>(perfEntries.Count + panelEntries.Count + soundEntries.Count + motorNoiseEntries.Count + xmlEntries.Count);
+            vehBatch.AddRange(perfEntries);
             vehBatch.AddRange(panelEntries);
             vehBatch.AddRange(soundEntries);
             vehBatch.AddRange(motorNoiseEntries);
@@ -619,6 +627,11 @@ namespace ScenarioOnDrive.Core.Parser
             if (vehBatch.Count > 0)
             {
                 await PrefetchBatchAsync(vehBatch, result, state, cancellationToken).ConfigureAwait(false);
+            }
+
+            foreach (DriveIndexEntry perfEntry in perfEntries)
+            {
+                await ProcessPerformanceCurveAsync(perfEntry, result, state, addFile, parsedFiles, cancellationToken).ConfigureAwait(false);
             }
 
             foreach (DriveIndexEntry panelEntry in panelEntries)
@@ -663,6 +676,24 @@ namespace ScenarioOnDrive.Core.Parser
             foreach (DriveIndexEntry xmlEntry in xmlEntries)
             {
                 await ProcessPluginXmlAsync(xmlEntry, options, result, state, addFile, parsedFiles, syncedPluginFolders, cancellationToken).ConfigureAwait(false);
+            }
+        }
+
+        private async Task ProcessPerformanceCurveAsync(
+            DriveIndexEntry perfEntry,
+            DependencyResolutionResult result,
+            ResolveState state,
+            Action<DriveIndexEntry> addFile,
+            HashSet<string> parsedFiles,
+            CancellationToken cancellationToken)
+        {
+            if (!parsedFiles.Add(perfEntry.VirtualPath)) return;
+            addFile(perfEntry);
+
+            byte[] bytes = await ReadAndCacheAsync(perfEntry, result, state, cancellationToken).ConfigureAwait(false);
+            foreach (string rel in BveReferenceParser.ParsePerformanceCurveConfig(BveEncodingDetector.Decode(bytes).Text))
+            {
+                TryAddRelative(perfEntry.VirtualPath, rel, "Vehicle.PerformanceCurveTable", addFile, result);
             }
         }
 

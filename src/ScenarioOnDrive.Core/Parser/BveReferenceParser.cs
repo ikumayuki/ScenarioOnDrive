@@ -344,6 +344,35 @@ namespace ScenarioOnDrive.Core.Parser
             return paths;
         }
 
+        public static IList<string> ParsePerformanceCurveConfig(string text)
+        {
+            var paths = new List<string>();
+            foreach (string rawLine in SplitLines(text))
+            {
+                string line = StripLineComment(rawLine, allowDoubleSlash: false, allowSemicolon: true).Trim();
+                if (line.Length == 0 || line.StartsWith("BveTs", StringComparison.OrdinalIgnoreCase) || line.StartsWith("["))
+                {
+                    continue;
+                }
+
+                Match m = KeyValueRegex.Match(line);
+                if (!m.Success) continue;
+
+                string key = m.Groups[1].Value.Trim().ToLowerInvariant();
+                string value = Unquote(m.Groups[2].Value.Trim());
+                if (string.IsNullOrWhiteSpace(value)) continue;
+
+                if (key == "params" || key == "force" || key == "maxforce" ||
+                    key == "current" || key == "maxcurrent" || key == "noloadcurrent" ||
+                    BvePathNormalizer.GetExtension(value) == ".csv" ||
+                    value.Contains("\\") || value.Contains("/"))
+                {
+                    paths.Add(value);
+                }
+            }
+            return paths;
+        }
+
         public static IList<ParsedReference> ParseMap(string text)
         {
             var variables = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase);
