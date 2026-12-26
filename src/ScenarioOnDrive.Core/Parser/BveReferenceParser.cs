@@ -29,6 +29,8 @@ namespace ScenarioOnDrive.Core.Parser
         public string Title { get; set; } = string.Empty;
         public string RouteTitle { get; set; } = string.Empty;
         public string VehicleTitle { get; set; } = string.Empty;
+        public string Author { get; set; } = string.Empty;
+        public string Comment { get; set; } = string.Empty;
         public List<string> Routes { get; set; } = new List<string>();
         public List<string> Vehicles { get; set; } = new List<string>();
         public List<string> Images { get; set; } = new List<string>();
@@ -40,6 +42,9 @@ namespace ScenarioOnDrive.Core.Parser
         public string Title { get; set; } = string.Empty;
         public string RouteTitle { get; set; } = string.Empty;
         public string VehicleTitle { get; set; } = string.Empty;
+        public string Author { get; set; } = string.Empty;
+        public string Comment { get; set; } = string.Empty;
+        public string ImagePath { get; set; } = string.Empty;
     }
 
     public sealed class ParsedVehicleFile
@@ -138,6 +143,12 @@ namespace ScenarioOnDrive.Core.Parser
                     case "vehicletitle":
                         result.VehicleTitle = Unquote(rawValue);
                         break;
+                    case "author":
+                        result.Author = Unquote(rawValue);
+                        break;
+                    case "comment":
+                        result.Comment = Unquote(rawValue);
+                        break;
                     case "route":
                         foreach (string alt in SplitWeightedAlternatives(rawValue))
                             result.Routes.Add(alt);
@@ -191,6 +202,9 @@ namespace ScenarioOnDrive.Core.Parser
             info.Title = parsed.Title ?? string.Empty;
             info.RouteTitle = parsed.RouteTitle ?? string.Empty;
             info.VehicleTitle = parsed.VehicleTitle ?? string.Empty;
+            info.Author = parsed.Author ?? string.Empty;
+            info.Comment = parsed.Comment ?? string.Empty;
+            info.ImagePath = parsed.Images.Count > 0 ? parsed.Images[0] : string.Empty;
             return info;
         }
 

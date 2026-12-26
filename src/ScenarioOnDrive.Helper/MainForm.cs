@@ -36,11 +36,20 @@ namespace ScenarioOnDrive.Helper
         private GoogleOAuthClient _oauthClient;
         private GoogleDriveApiClient _driveClient;
         private CancellationTokenSource _activeCts;
+        private CancellationTokenSource _previewCts;
+        private readonly Dictionary<string, Image> _thumbnailCache = new Dictionary<string, Image>(StringComparer.OrdinalIgnoreCase);
+        private readonly LinkedList<string> _thumbnailLru = new LinkedList<string>();
+        private const int MaxCachedThumbnails = 24;
+        private bool _headerCacheDirty;
         private bool _resultWritten;
 
         // UI controls - Scenarios tab
         private TextBox _searchBox;
         private ListView _scenarioListView;
+        private PictureBox _previewImageBox;
+        private Label _detailTitleLabel;
+        private Label _detailCommentLabel;
+        private Label _detailMetaLabel;
         private TextBox _directUrlBox;
         private CheckBox _saveRuleCheck;
         private Button _refreshIndexBtn;
@@ -109,8 +118,8 @@ namespace ScenarioOnDrive.Helper
             string archText = _args.Is64BitTarget ? "BVE6 (x64)" : "BVE5.8 (x86)";
             Text = $"ScenarioOnDrive ランチャー - {archText}";
             StartPosition = FormStartPosition.CenterScreen;
-            Size = new Size(960, 640);
-            MinimumSize = new Size(920, 560);
+            Size = new Size(1060, 720);
+            MinimumSize = new Size(920, 620);
 
             var tabs = new TabControl { Dock = DockStyle.Fill };
             tabs.TabPages.Add(BuildScenariosTab());
@@ -188,14 +197,80 @@ namespace ScenarioOnDrive.Helper
                 View = View.Details,
                 FullRowSelect = true,
                 GridLines = true,
-                MultiSelect = false
+                MultiSelect = false,
+                ShowGroups = true,
+                HideSelection = false
             };
-            _scenarioListView.Columns.Add("シナリオパス (Drive 上)", 420);
-            _scenarioListView.Columns.Add("タイトル", 180);
-            _scenarioListView.Columns.Add("更新状態", 80);
-            _scenarioListView.Columns.Add("サイズ", 80);
-            _scenarioListView.Columns.Add("最終更新 (UTC)", 150);
+            _scenarioListView.Columns.Add("タイトル", 260);
+            _scenarioListView.Columns.Add("路線名", 160);
+            _scenarioListView.Columns.Add("車両名", 160);
+            _scenarioListView.Columns.Add("作者", 120);
+            _scenarioListView.Columns.Add("更新", 68);
+            _scenarioListView.Columns.Add("ファイル", 230);
+            _scenarioListView.SelectedIndexChanged += async (s, e) => await UpdateSelectedScenarioDetailAsync();
             _scenarioListView.DoubleClick += async (s, e) => await LaunchSelectedScenarioAsync(false, false);
+
+            var detailPanel = new Panel
+            {
+                Dock = DockStyle.Bottom,
+                Height = 122,
+                BackColor = Color.FromArgb(242, 244, 247),
+                Padding = new Padding(10, 8, 10, 8)
+            };
+            detailPanel.Paint += (s, e) =>
+            {
+                using (var pen = new Pen(Color.FromArgb(210, 214, 220)))
+                {
+                    e.Graphics.DrawLine(pen, 0, 0, detailPanel.Width, 0);
+                }
+            };
+
+            _previewImageBox = new PictureBox
+            {
+                Dock = DockStyle.Left,
+                Width = 160,
+                SizeMode = PictureBoxSizeMode.Zoom,
+                BackColor = Color.White,
+                BorderStyle = BorderStyle.FixedSingle
+            };
+
+            var detailTextPanel = new Panel
+            {
+                Dock = DockStyle.Fill,
+                Padding = new Padding(12, 0, 0, 0)
+            };
+
+            _detailTitleLabel = new Label
+            {
+                Dock = DockStyle.Top,
+                Height = 23,
+                Font = new Font(Font.FontFamily, 10.5f, FontStyle.Bold),
+                ForeColor = Color.FromArgb(20, 20, 20),
+                AutoEllipsis = true,
+                Text = "シナリオを選択すると詳細が表示されます"
+            };
+            _detailCommentLabel = new Label
+            {
+                Dock = DockStyle.Top,
+                Height = 36,
+                ForeColor = Color.FromArgb(45, 45, 45),
+                AutoEllipsis = true,
+                Text = string.Empty
+            };
+            _detailMetaLabel = new Label
+            {
+                Dock = DockStyle.Fill,
+                ForeColor = Color.FromArgb(80, 80, 80),
+                AutoEllipsis = true,
+                Text = "「ヘッダー検証」を実行すると、路線・車両・作者・説明・サムネイル情報が一覧に反映されます。"
+            };
+
+            detailTextPanel.Controls.Add(_detailMetaLabel);
+            detailTextPanel.Controls.Add(_detailCommentLabel);
+            detailTextPanel.Controls.Add(_detailTitleLabel);
+
+            detailPanel.Controls.Add(detailTextPanel);
+            detailPanel.Controls.Add(_previewImageBox);
 
             var actionPanel = new Panel { Dock = DockStyle.Bottom, Height = 84, Padding = new Padding(6) };
 
@@ -228,6 +303,7 @@ namespace ScenarioOnDrive.Helper
             actionPanel.Controls.Add(directRow);
 
             page.Controls.Add(_scenarioListView);
+            page.Controls.Add(detailPanel);
             page.Controls.Add(topBar);
             page.Controls.Add(actionPanel);
             return page;
@@ -402,6 +478,27 @@ namespace ScenarioOnDrive.Helper
         private void OnMainFormClosing(object sender, FormClosingEventArgs e)
         {
             _activeCts?.Cancel();
+            _previewCts?.Cancel();
+            _previewCts?.Dispose();
+            _previewCts = null;
+
+            if (_previewImageBox != null)
+            {
+                _previewImageBox.Image = null;
+            }
+            foreach (Image img in _thumbnailCache.Values)
+            {
+                img.Dispose();
+            }
+            _thumbnailCache.Clear();
+            _thumbnailLru.Clear();
+
+            if (_headerCacheDirty)
+            {
+                try { _headerStore.Save(); } catch { }
+                _headerCacheDirty = false;
+            }
+
             if (!_resultWritten)
             {
                 WriteResult(new HelperResultMessage { Status = HelperResultStatus.Cancelled });
@@ -826,7 +923,7 @@ namespace ScenarioOnDrive.Helper
                 ScenarioHeaderCacheEntry dummy;
                 for (int i = 0; i < rootTxtFiles.Count; i++)
                 {
-                    if (!_headerStore.TryGetValid(rootTxtFiles[i], out dummy))
+                    if (!_headerStore.TryGetValidFull(rootTxtFiles[i], out dummy))
                     {
                         uncachedRoot.Add(rootTxtFiles[i]);
                     }
@@ -871,7 +968,7 @@ namespace ScenarioOnDrive.Helper
                             }
                             if ((hitIds.Contains(entry.FileId) || hitIds.Contains(entry.EffectiveFileId)) &&
                                 seenPaths.Add(entry.VirtualPath) &&
-                                !_headerStore.TryGetValid(entry, out dummy))
+                                !_headerStore.TryGetValidFull(entry, out dummy))
                             {
                                 fullTextTargets.Add(entry);
                             }
@@ -973,7 +1070,7 @@ namespace ScenarioOnDrive.Helper
                         {
                             try
                             {
-                                HeaderReadResult header = await _driveClient.ReadHeaderBytesAsync(entry, 1536, linkedCts.Token).ConfigureAwait(false);
+                                HeaderReadResult header = await _driveClient.ReadHeaderBytesAsync(entry, 4096, linkedCts.Token).ConfigureAwait(false);
                                 ScenarioHeaderInfo info = BveReferenceParser.InspectScenarioHeader(header.Bytes, header.IsTruncated);
                                 _headerStore.Upsert(entry, info);
                                 if (info.IsScenario)
@@ -1048,6 +1145,7 @@ namespace ScenarioOnDrive.Helper
             try
             {
                 _scenarioListView.Items.Clear();
+                _scenarioListView.Groups.Clear();
                 string filter = (_searchBox.Text ?? string.Empty).Trim();
                 int mode = _displayModeCombo != null ? _displayModeCombo.SelectedIndex : 0;
 
@@ -1117,43 +1215,77 @@ namespace ScenarioOnDrive.Helper
                     sourceEntries = _index.FindScenarioCandidates(filterKnownNonScenarios: false);
                 }
 
-                var items = new List<ListViewItem>(sourceEntries.Count);
+                var pendingRows = new List<Tuple<DriveIndexEntry, ScenarioHeaderCacheEntry, string>>(sourceEntries.Count);
+                bool hasAnyRouteTitle = false;
+
                 for (int i = 0; i < sourceEntries.Count; i++)
                 {
                     DriveIndexEntry entry = sourceEntries[i];
                     ScenarioHeaderCacheEntry header;
                     _headerStore.TryGetValid(entry, out header);
-                    string title = header != null
-                        ? (!string.IsNullOrEmpty(header.Title) ? header.Title : header.RouteTitle)
-                        : string.Empty;
 
-                    if (!string.IsNullOrEmpty(filter) &&
-                        entry.VirtualPath.IndexOf(filter, StringComparison.OrdinalIgnoreCase) < 0 &&
-                        (string.IsNullOrEmpty(title) || title.IndexOf(filter, StringComparison.OrdinalIgnoreCase) < 0))
+                    if (!string.IsNullOrEmpty(filter) && !MatchesSearchFilter(entry, header, filter))
                     {
                         continue;
                     }
 
-                    ScenarioPlayHistoryEntry history;
-                    historyByPath.TryGetValue(entry.VirtualPath, out history);
-                    string updateBadge = history == null ? "未プレイ" : "履歴あり";
-                    if (history != null && history.Files != null)
+                    if (header != null && !string.IsNullOrEmpty(header.RouteTitle))
                     {
-                        PlayHistoryFileFingerprint prevScenario = history.Files.FirstOrDefault(f =>
-                            string.Equals(f.VirtualPath, entry.VirtualPath, StringComparison.OrdinalIgnoreCase));
-                        if (prevScenario != null &&
-                            (!string.Equals(prevScenario.Md5Checksum, entry.Md5Checksum, StringComparison.OrdinalIgnoreCase) ||
-                             !string.Equals(prevScenario.ModifiedTimeUtc, entry.ModifiedTimeUtc, StringComparison.OrdinalIgnoreCase)))
-                        {
-                            updateBadge = "更新あり";
-                        }
+                        hasAnyRouteTitle = true;
                     }
 
-                    var item = new ListViewItem(entry.VirtualPath) { Tag = entry };
-                    item.SubItems.Add(title);
+                    string updateBadge = ComputeUpdateBadge(entry, historyByPath);
+                    pendingRows.Add(Tuple.Create(entry, header, updateBadge));
+                }
+
+                var groupMap = new Dictionary<string, ListViewGroup>(StringComparer.OrdinalIgnoreCase);
+                if (hasAnyRouteTitle)
+                {
+                    var groupNames = new SortedSet<string>(StringComparer.OrdinalIgnoreCase);
+                    for (int i = 0; i < pendingRows.Count; i++)
+                    {
+                        ScenarioHeaderCacheEntry h = pendingRows[i].Item2;
+                        string gName = (h != null && !string.IsNullOrWhiteSpace(h.RouteTitle)) ? h.RouteTitle.Trim() : "（路線名未取得）";
+                        groupNames.Add(gName);
+                    }
+                    foreach (string gName in groupNames)
+                    {
+                        var group = new ListViewGroup(gName, HorizontalAlignment.Left);
+                        groupMap[gName] = group;
+                        _scenarioListView.Groups.Add(group);
+                    }
+                }
+
+                var items = new List<ListViewItem>(pendingRows.Count);
+                for (int i = 0; i < pendingRows.Count; i++)
+                {
+                    DriveIndexEntry entry = pendingRows[i].Item1;
+                    ScenarioHeaderCacheEntry h = pendingRows[i].Item2;
+                    string updateBadge = pendingRows[i].Item3;
+
+                    string displayTitle = (h != null && !string.IsNullOrWhiteSpace(h.Title))
+                        ? h.Title
+                        : ScenarioOnDrive.Core.Paths.BvePathNormalizer.GetFileName(entry.VirtualPath);
+                    string routeTitle = h?.RouteTitle ?? string.Empty;
+                    string vehicleTitle = h?.VehicleTitle ?? string.Empty;
+                    string author = h?.Author ?? string.Empty;
+
+                    var item = new ListViewItem(displayTitle) { Tag = entry };
+                    item.SubItems.Add(routeTitle);
+                    item.SubItems.Add(vehicleTitle);
+                    item.SubItems.Add(author);
                     item.SubItems.Add(updateBadge);
-                    item.SubItems.Add(entry.Size < 1024 ? entry.Size + " B" : (entry.Size / 1024.0).ToString("0.0") + " KB");
-                    item.SubItems.Add(entry.ModifiedTimeUtc);
+                    item.SubItems.Add(entry.VirtualPath);
+
+                    if (hasAnyRouteTitle)
+                    {
+                        string gName = !string.IsNullOrWhiteSpace(routeTitle) ? routeTitle.Trim() : "（路線名未取得）";
+                        ListViewGroup grp;
+                        if (groupMap.TryGetValue(gName, out grp))
+                        {
+                            item.Group = grp;
+                        }
+                    }
                     items.Add(item);
                 }
 
@@ -1165,6 +1297,273 @@ namespace ScenarioOnDrive.Helper
             finally
             {
                 _scenarioListView.EndUpdate();
+            }
+
+            if (_scenarioListView.SelectedItems.Count == 0)
+            {
+                RenderDetailPanel(null, null, string.Empty);
+            }
+        }
+
+        private static bool MatchesSearchFilter(DriveIndexEntry entry, ScenarioHeaderCacheEntry header, string filter)
+        {
+            if (entry.VirtualPath.IndexOf(filter, StringComparison.OrdinalIgnoreCase) >= 0) return true;
+            if (header == null) return false;
+            if (!string.IsNullOrEmpty(header.Title) && header.Title.IndexOf(filter, StringComparison.OrdinalIgnoreCase) >= 0) return true;
+            if (!string.IsNullOrEmpty(header.RouteTitle) && header.RouteTitle.IndexOf(filter, StringComparison.OrdinalIgnoreCase) >= 0) return true;
+            if (!string.IsNullOrEmpty(header.VehicleTitle) && header.VehicleTitle.IndexOf(filter, StringComparison.OrdinalIgnoreCase) >= 0) return true;
+            if (!string.IsNullOrEmpty(header.Author) && header.Author.IndexOf(filter, StringComparison.OrdinalIgnoreCase) >= 0) return true;
+            if (!string.IsNullOrEmpty(header.Comment) && header.Comment.IndexOf(filter, StringComparison.OrdinalIgnoreCase) >= 0) return true;
+            return false;
+        }
+
+        private static string ComputeUpdateBadge(DriveIndexEntry entry, Dictionary<string, ScenarioPlayHistoryEntry> historyByPath)
+        {
+            ScenarioPlayHistoryEntry history;
+            historyByPath.TryGetValue(entry.VirtualPath, out history);
+            string updateBadge = history == null ? "未プレイ" : "履歴あり";
+            if (history != null && history.Files != null)
+            {
+                PlayHistoryFileFingerprint prevScenario = history.Files.FirstOrDefault(f =>
+                    string.Equals(f.VirtualPath, entry.VirtualPath, StringComparison.OrdinalIgnoreCase));
+                if (prevScenario != null &&
+                    (!string.Equals(prevScenario.Md5Checksum, entry.Md5Checksum, StringComparison.OrdinalIgnoreCase) ||
+                     !string.Equals(prevScenario.ModifiedTimeUtc, entry.ModifiedTimeUtc, StringComparison.OrdinalIgnoreCase)))
+                {
+                    updateBadge = "更新あり";
+                }
+            }
+            return updateBadge;
+        }
+
+        private async Task UpdateSelectedScenarioDetailAsync()
+        {
+            _previewCts?.Cancel();
+            _previewCts?.Dispose();
+            _previewCts = new CancellationTokenSource();
+            CancellationToken ct = _previewCts.Token;
+
+            if (_scenarioListView.SelectedItems.Count == 0)
+            {
+                RenderDetailPanel(null, null, string.Empty);
+                return;
+            }
+
+            ListViewItem selectedItem = _scenarioListView.SelectedItems[0];
+            DriveIndexEntry entry = selectedItem.Tag as DriveIndexEntry;
+            if (entry == null)
+            {
+                RenderDetailPanel(null, null, string.Empty);
+                return;
+            }
+
+            string updateBadge = selectedItem.SubItems.Count > 4 ? selectedItem.SubItems[4].Text : string.Empty;
+            ScenarioHeaderCacheEntry header;
+            bool hasAny = _headerStore.TryGetValid(entry, out header);
+            bool hasFull = hasAny && ScenarioHeaderStore.HasFullMetadata(header);
+            RenderDetailPanel(entry, header, updateBadge);
+
+            if (!hasFull && _driveClient != null)
+            {
+                try
+                {
+                    HeaderReadResult read = await _driveClient.ReadHeaderBytesAsync(entry, 4096, ct);
+                    if (ct.IsCancellationRequested || IsDisposed) return;
+
+                    ScenarioHeaderInfo info = BveReferenceParser.InspectScenarioHeader(read.Bytes, read.IsTruncated);
+                    _headerStore.Upsert(entry, info);
+                    _headerCacheDirty = true;
+                    _headerStore.TryGetValid(entry, out header);
+
+                    if (header != null && !IsDisposed)
+                    {
+                        if (!string.IsNullOrWhiteSpace(header.Title))
+                        {
+                            selectedItem.Text = header.Title;
+                        }
+                        if (selectedItem.SubItems.Count >= 4)
+                        {
+                            selectedItem.SubItems[1].Text = header.RouteTitle ?? string.Empty;
+                            selectedItem.SubItems[2].Text = header.VehicleTitle ?? string.Empty;
+                            selectedItem.SubItems[3].Text = header.Author ?? string.Empty;
+                        }
+                        RenderDetailPanel(entry, header, updateBadge);
+                    }
+                }
+                catch (OperationCanceledException)
+                {
+                    return;
+                }
+                catch (Exception ex)
+                {
+                    _logger.Warn($"Lazy header preview failed for '{entry.VirtualPath}': {ex.Message}");
+                }
+            }
+
+            if (ct.IsCancellationRequested || IsDisposed || header == null || !header.IsScenario || string.IsNullOrWhiteSpace(header.ImagePath) || _driveClient == null)
+            {
+                return;
+            }
+
+            string resolvedImgPath;
+            if (!ScenarioOnDrive.Core.Paths.BvePathNormalizer.TryResolveRelative(entry.VirtualPath, header.ImagePath, out resolvedImgPath))
+            {
+                return;
+            }
+
+            DriveIndexEntry imgEntry;
+            if (!_index.TryGetByPath(resolvedImgPath, out imgEntry) || imgEntry.IsFolder || imgEntry.Size <= 0 || imgEntry.Size > 5L * 1024 * 1024)
+            {
+                return;
+            }
+
+            string cacheKey = imgEntry.EffectiveFileId + ":" + imgEntry.Md5Checksum;
+            Image cachedImg = GetCachedThumbnail(cacheKey);
+            if (cachedImg != null)
+            {
+                _previewImageBox.Image = cachedImg;
+                return;
+            }
+
+            try
+            {
+                byte[] imgBytes = await _driveClient.ReadBytesAsync(imgEntry, ct);
+                if (ct.IsCancellationRequested || IsDisposed) return;
+
+                Image decoded = DecodeThumbnailImage(imgBytes);
+                if (decoded == null) return;
+
+                StoreCachedThumbnail(cacheKey, decoded);
+                if (!ct.IsCancellationRequested && !IsDisposed &&
+                    _scenarioListView.SelectedItems.Count > 0 &&
+                    ReferenceEquals(_scenarioListView.SelectedItems[0].Tag, entry))
+                {
+                    _previewImageBox.Image = decoded;
+                }
+            }
+            catch (OperationCanceledException)
+            {
+            }
+            catch (Exception ex)
+            {
+                _logger.Warn($"Thumbnail preview failed for '{resolvedImgPath}': {ex.Message}");
+            }
+        }
+
+        private void RenderDetailPanel(DriveIndexEntry entry, ScenarioHeaderCacheEntry header, string updateBadge)
+        {
+            if (_detailTitleLabel == null || IsDisposed) return;
+
+            if (entry == null)
+            {
+                _previewImageBox.Image = null;
+                _detailTitleLabel.Text = "シナリオを選択すると詳細が表示されます";
+                _detailCommentLabel.Text = string.Empty;
+                _detailMetaLabel.Text = "「ヘッダー検証」を実行すると、路線・車両・作者・説明・サムネイル情報が一覧に反映されます。";
+                return;
+            }
+
+            if (header != null && !header.IsScenario)
+            {
+                _previewImageBox.Image = null;
+                _detailTitleLabel.Text = ScenarioOnDrive.Core.Paths.BvePathNormalizer.GetFileName(entry.VirtualPath) + "（非シナリオ）";
+                _detailCommentLabel.Text = "このファイルは BveTs Scenario ヘッダーで始まっていません。";
+                _detailMetaLabel.Text = $"ファイル: {entry.VirtualPath}";
+                return;
+            }
+
+            _previewImageBox.Image = null;
+            if (header != null && !string.IsNullOrWhiteSpace(header.ImagePath))
+            {
+                string resolvedImgPath;
+                DriveIndexEntry imgEntry;
+                if (ScenarioOnDrive.Core.Paths.BvePathNormalizer.TryResolveRelative(entry.VirtualPath, header.ImagePath, out resolvedImgPath) &&
+                    _index.TryGetByPath(resolvedImgPath, out imgEntry))
+                {
+                    Image cached = GetCachedThumbnail(imgEntry.EffectiveFileId + ":" + imgEntry.Md5Checksum);
+                    if (cached != null) _previewImageBox.Image = cached;
+                }
+            }
+
+            string title = (header != null && !string.IsNullOrWhiteSpace(header.Title))
+                ? header.Title
+                : ScenarioOnDrive.Core.Paths.BvePathNormalizer.GetFileName(entry.VirtualPath);
+            string route = (header != null && !string.IsNullOrWhiteSpace(header.RouteTitle)) ? header.RouteTitle : "-";
+            string vehicle = (header != null && !string.IsNullOrWhiteSpace(header.VehicleTitle)) ? header.VehicleTitle : "-";
+            string author = (header != null && !string.IsNullOrWhiteSpace(header.Author)) ? header.Author : "-";
+            string comment = header?.Comment ?? string.Empty;
+            string sizeText = entry.Size < 1024 ? entry.Size + " B" : (entry.Size / 1024.0).ToString("0.0") + " KB";
+
+            _detailTitleLabel.Text = title;
+            _detailCommentLabel.Text = !string.IsNullOrWhiteSpace(comment)
+                ? comment
+                : (header == null ? "詳細を読み込み中...（「ヘッダー検証」で全件を一括取得できます）" : "（説明なし）");
+            _detailMetaLabel.Text =
+                $"路線: {route}    車両: {vehicle}\r\n" +
+                $"作者: {author}    状態: {updateBadge}    サイズ: {sizeText}\r\n" +
+                $"ファイル: {entry.VirtualPath}";
+        }
+
+        private Image GetCachedThumbnail(string key)
+        {
+            Image img;
+            if (!_thumbnailCache.TryGetValue(key, out img))
+            {
+                return null;
+            }
+            _thumbnailLru.Remove(key);
+            _thumbnailLru.AddLast(key);
+            return img;
+        }
+
+        private void StoreCachedThumbnail(string key, Image img)
+        {
+            Image existing;
+            if (_thumbnailCache.TryGetValue(key, out existing))
+            {
+                _thumbnailLru.Remove(key);
+                _thumbnailLru.AddLast(key);
+                img.Dispose();
+                return;
+            }
+
+            _thumbnailCache[key] = img;
+            _thumbnailLru.AddLast(key);
+
+            while (_thumbnailLru.Count > MaxCachedThumbnails)
+            {
+                string oldestKey = _thumbnailLru.First.Value;
+                _thumbnailLru.RemoveFirst();
+                Image oldImg;
+                if (_thumbnailCache.TryGetValue(oldestKey, out oldImg))
+                {
+                    if (ReferenceEquals(_previewImageBox.Image, oldImg))
+                    {
+                        _previewImageBox.Image = null;
+                    }
+                    oldImg.Dispose();
+                    _thumbnailCache.Remove(oldestKey);
+                }
+            }
+        }
+
+        private static Image DecodeThumbnailImage(byte[] bytes)
+        {
+            if (bytes == null || bytes.Length == 0)
+            {
+                return null;
+            }
+            try
+            {
+                using (var ms = new MemoryStream(bytes, writable: false))
+                using (Image raw = Image.FromStream(ms))
+                {
+                    return new Bitmap(raw);
+                }
+            }
+            catch
+            {
+                return null;
             }
         }
 

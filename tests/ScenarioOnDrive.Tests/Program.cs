@@ -1076,12 +1076,22 @@ namespace ScenarioOnDrive.Tests
 
             // Header inspection: Shift-JIS, truncated UTF-8 BOM, prose mentioning BveTs Scenario, Vehicle header, empty
             Encoding sjis = Encoding.GetEncoding(932);
-            byte[] sjisBytes = sjis.GetBytes("BveTs Scenario 2.00:shift_jis\r\nTitle = 特急しなの1号\r\nRouteTitle = 中央西線\r\nVehicleTitle = 383系\r\n");
+            byte[] sjisBytes = sjis.GetBytes(
+                "BveTs Scenario 2.00:shift_jis\r\n" +
+                "Title = 特急しなの1号\r\n" +
+                "RouteTitle = 中央西線\r\n" +
+                "VehicleTitle = 383系\r\n" +
+                "Author = テスト作者\r\n" +
+                "Image = Chuo\\thumb.png\r\n" +
+                "Comment = 名古屋から塩尻へ向かう特急列車です。\r\n");
             ScenarioHeaderInfo sjisInfo = BveReferenceParser.InspectScenarioHeader(sjisBytes, isTruncated: false);
             AssertTrue(sjisInfo.IsScenario, "Shift-JIS scenario detected");
             AssertEqual("特急しなの1号", sjisInfo.Title, "Shift-JIS title");
             AssertEqual("中央西線", sjisInfo.RouteTitle, "Shift-JIS route title");
             AssertEqual("383系", sjisInfo.VehicleTitle, "Shift-JIS vehicle title");
+            AssertEqual("テスト作者", sjisInfo.Author, "Shift-JIS author");
+            AssertEqual(@"Chuo\thumb.png", sjisInfo.ImagePath, "Shift-JIS image path");
+            AssertEqual("名古屋から塩尻へ向かう特急列車です。", sjisInfo.Comment, "Shift-JIS comment");
 
             byte[] utf8Full = new byte[] { 0xEF, 0xBB, 0xBF }.Concat(
                 Encoding.UTF8.GetBytes("BveTs Scenario 2.00:utf-8\nTitle = 阪和線快速\nRoute = Map.txt\nComment = あいうえお\n")).ToArray();
@@ -1134,7 +1144,7 @@ namespace ScenarioOnDrive.Tests
             HeaderReadResult emptyHdr = await client.ReadHeaderBytesAsync(new DriveIndexEntry { FileId = "empty", Size = 0 }, 1536);
             AssertEqual(0, emptyHdr.Bytes.Length, "416 returns empty header");
 
-            // ScenarioHeaderStore persistence and fingerprint invalidation
+            // ScenarioHeaderStore persistence, v2 metadata fields, and fingerprint invalidation
             string cachePath = Path.Combine(Path.GetTempPath(), "sod_hdr_" + Guid.NewGuid().ToString("N") + ".json");
             try
             {
@@ -1150,6 +1160,25 @@ namespace ScenarioOnDrive.Tests
                 var reloaded = new ScenarioHeaderStore(cachePath);
                 AssertEqual(1, reloaded.CountVerifiedScenarios(idx), "Reloaded store counts 1 verified scenario");
                 AssertEqual(@"Line\Run.txt", reloaded.GetVerifiedScenarios(idx)[0].VirtualPath, "Verified scenario matches");
+                ScenarioHeaderCacheEntry fullCached;
+                AssertTrue(reloaded.TryGetValidFull(entry1, out fullCached), "v2 metadata marked full");
+                AssertEqual("テスト作者", fullCached.Author, "Cached Author round-trip");
+                AssertEqual(@"Chuo\thumb.png", fullCached.ImagePath, "Cached ImagePath round-trip");
+                AssertEqual("名古屋から塩尻へ向かう特急列車です。", fullCached.Comment, "Cached Comment round-trip");
+
+                // Legacy v1 entry stays visible via TryGetValid, but TryGetValidFull triggers refresh
+                JsonFileStore.SaveAtomic(cachePath, new ScenarioHeaderCacheDatabase
+                {
+                    Entries = new List<ScenarioHeaderCacheEntry>
+                    {
+                        new ScenarioHeaderCacheEntry { FileId = "s1", Size = 100, Md5Checksum = "m1", ModifiedTimeUtc = "2026-12-01T00:00:00Z", IsScenario = true, Title = "OldV1", SchemaVersion = 0 }
+                    }
+                });
+                var v1Reloaded = new ScenarioHeaderStore(cachePath);
+                ScenarioHeaderCacheEntry v1Any;
+                ScenarioHeaderCacheEntry v1Full;
+                AssertTrue(v1Reloaded.TryGetValid(entry1, out v1Any), "Legacy v1 still readable");
+                AssertTrue(!v1Reloaded.TryGetValidFull(entry1, out v1Full), "Legacy v1 triggers metadata refresh");
 
                 entry1.Md5Checksum = "m1_changed";
                 ScenarioHeaderCacheEntry cachedAfterChange;

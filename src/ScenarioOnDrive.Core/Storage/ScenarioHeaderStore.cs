@@ -32,6 +32,18 @@ namespace ScenarioOnDrive.Core.Storage
 
         [DataMember(Name = "vehicleTitle")]
         public string VehicleTitle { get; set; } = string.Empty;
+
+        [DataMember(Name = "author")]
+        public string Author { get; set; } = string.Empty;
+
+        [DataMember(Name = "comment")]
+        public string Comment { get; set; } = string.Empty;
+
+        [DataMember(Name = "imagePath")]
+        public string ImagePath { get; set; } = string.Empty;
+
+        [DataMember(Name = "schemaVersion")]
+        public int SchemaVersion { get; set; }
     }
 
     [DataContract]
@@ -47,6 +59,8 @@ namespace ScenarioOnDrive.Core.Storage
     /// </summary>
     public sealed class ScenarioHeaderStore
     {
+        public const int CurrentSchemaVersion = 2;
+
         private readonly string _filePath;
         private readonly object _sync = new object();
         private readonly Dictionary<string, ScenarioHeaderCacheEntry> _byFileId =
@@ -69,6 +83,11 @@ namespace ScenarioOnDrive.Core.Storage
             }
         }
 
+        public static bool HasFullMetadata(ScenarioHeaderCacheEntry entry)
+        {
+            return entry != null && entry.SchemaVersion >= CurrentSchemaVersion;
+        }
+
         public bool TryGetValid(DriveIndexEntry indexEntry, out ScenarioHeaderCacheEntry cached)
         {
             cached = null;
@@ -84,15 +103,23 @@ namespace ScenarioOnDrive.Core.Storage
                 {
                     return false;
                 }
-                if (existing.Size != indexEntry.Size ||
-                    !string.Equals(existing.ModifiedTimeUtc ?? string.Empty, indexEntry.ModifiedTimeUtc ?? string.Empty, StringComparison.OrdinalIgnoreCase) ||
-                    !string.Equals(existing.Md5Checksum ?? string.Empty, indexEntry.Md5Checksum ?? string.Empty, StringComparison.OrdinalIgnoreCase))
+                if (!MatchesFingerprint(existing, indexEntry))
                 {
                     return false;
                 }
                 cached = existing;
                 return true;
             }
+        }
+
+        public bool TryGetValidFull(DriveIndexEntry indexEntry, out ScenarioHeaderCacheEntry cached)
+        {
+            if (TryGetValid(indexEntry, out cached) && HasFullMetadata(cached))
+            {
+                return true;
+            }
+            cached = null;
+            return false;
         }
 
         public void Upsert(DriveIndexEntry indexEntry, ScenarioHeaderInfo info)
@@ -113,7 +140,11 @@ namespace ScenarioOnDrive.Core.Storage
                     IsScenario = info.IsScenario,
                     Title = info.Title ?? string.Empty,
                     RouteTitle = info.RouteTitle ?? string.Empty,
-                    VehicleTitle = info.VehicleTitle ?? string.Empty
+                    VehicleTitle = info.VehicleTitle ?? string.Empty,
+                    Author = info.Author ?? string.Empty,
+                    Comment = info.Comment ?? string.Empty,
+                    ImagePath = info.ImagePath ?? string.Empty,
+                    SchemaVersion = CurrentSchemaVersion
                 };
             }
         }
