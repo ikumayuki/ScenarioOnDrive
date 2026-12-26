@@ -201,7 +201,7 @@ namespace ScenarioOnDrive.Core.Parser
                     result.RouteFolderPath = BvePathNormalizer.GetDirectoryName(mapEntry.VirtualPath);
                 }
                 var mapVariables = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase);
-                await ProcessMapAsync(mapEntry, 0, options, result, state, mapVariables, addFile, parsedFiles, syncedPluginFolders, cancellationToken).ConfigureAwait(false);
+                await ProcessMapAsync(mapEntry, mapEntry.VirtualPath, 0, options, result, state, mapVariables, addFile, parsedFiles, syncedPluginFolders, cancellationToken).ConfigureAwait(false);
             }
 
             // Vehicles
@@ -285,6 +285,7 @@ namespace ScenarioOnDrive.Core.Parser
 
         private async Task ProcessMapAsync(
             DriveIndexEntry mapEntry,
+            string rootMapPath,
             int depth,
             DependencyResolverOptions options,
             DependencyResolutionResult result,
@@ -333,7 +334,7 @@ namespace ScenarioOnDrive.Core.Parser
                 }
 
                 DriveIndexEntry previewTarget;
-                if (!TryResolveExisting(mapEntry.VirtualPath, previewPath, out previewTarget) ||
+                if (!TryResolveMapExisting(rootMapPath, mapEntry.VirtualPath, previewPath, out previewTarget) ||
                     parsedFiles.Contains(previewTarget.VirtualPath))
                 {
                     continue;
@@ -394,7 +395,7 @@ namespace ScenarioOnDrive.Core.Parser
                 }
 
                 DriveIndexEntry target;
-                if (!TryResolveEntry(mapEntry.VirtualPath, rawPath, stmt.Kind, result, out target))
+                if (!TryResolveMapEntry(rootMapPath, mapEntry.VirtualPath, rawPath, stmt.Kind, result, out target))
                 {
                     continue;
                 }
@@ -402,7 +403,7 @@ namespace ScenarioOnDrive.Core.Parser
                 string kindLower = stmt.Kind.ToLowerInvariant();
                 if (kindLower == "include")
                 {
-                    await ProcessMapAsync(target, depth + 1, options, result, state, mapVariables, addFile, parsedFiles, syncedPluginFolders, cancellationToken).ConfigureAwait(false);
+                    await ProcessMapAsync(target, rootMapPath, depth + 1, options, result, state, mapVariables, addFile, parsedFiles, syncedPluginFolders, cancellationToken).ConfigureAwait(false);
                 }
                 else if (kindLower == "structure.load")
                 {
@@ -1162,6 +1163,61 @@ namespace ScenarioOnDrive.Core.Parser
                 addFile(entry);
                 return true;
             }
+            return false;
+        }
+
+        private bool TryResolveMapExisting(string rootMapPath, string currentMapPath, string rawRef, out DriveIndexEntry entry)
+        {
+            // BVE5/6 expands `include` textually into the root map file, so paths inside included maps
+            // resolve relative to rootMapPath first.
+            if (TryResolveExisting(rootMapPath, rawRef, out entry))
+            {
+                return true;
+            }
+            if (!string.Equals(rootMapPath, currentMapPath, StringComparison.OrdinalIgnoreCase))
+            {
+                return TryResolveExisting(currentMapPath, rawRef, out entry);
+            }
+            return false;
+        }
+
+        private bool TryResolveMapEntry(
+            string rootMapPath,
+            string currentMapPath,
+            string rawRef,
+            string kind,
+            DependencyResolutionResult result,
+            out DriveIndexEntry entry)
+        {
+            if (TryResolveExisting(rootMapPath, rawRef, out entry))
+            {
+                return true;
+            }
+            if (!string.Equals(rootMapPath, currentMapPath, StringComparison.OrdinalIgnoreCase) &&
+                TryResolveExisting(currentMapPath, rawRef, out entry))
+            {
+                result.Warnings.Add(
+                    $"Resolved '{rawRef}' [{kind}] relative to included map '{currentMapPath}' because it was not found relative to root map '{rootMapPath}'.");
+                return true;
+            }
+
+            string resolvedPath;
+            string reason;
+            if (!BvePathNormalizer.TryResolveRelative(rootMapPath, rawRef, out resolvedPath))
+            {
+                reason = $"Unsafe or absolute path in {kind}.";
+            }
+            else
+            {
+                reason = $"Not found in Drive index ({resolvedPath}) [{kind}].";
+            }
+            entry = null;
+            result.UnresolvedReferences.Add(new UnresolvedReferenceInfo
+            {
+                SourceFile = currentMapPath,
+                RawReference = rawRef,
+                Reason = reason
+            });
             return false;
         }
 

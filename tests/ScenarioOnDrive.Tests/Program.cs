@@ -574,7 +574,8 @@ namespace ScenarioOnDrive.Tests
                 "include 'vars.txt';\n" +
                 "Structure.Load($strList);\n" +
                 "$trainDir = '.';\n" +
-                "include 'tsutei_kido2.txt';\n" +
+                "Include 'tsutei_senbetsu\\tsutei_kido2.txt';\n" +
+                "include'tsutei_kawasaki.txt';\n" +
                 "$partFile = 'after_rebind_A.csv';\n" +
                 "include 'rebind_holder.txt';\n" +
                 "$partFile = 'after_rebind_B.csv';\n" +
@@ -593,19 +594,26 @@ namespace ScenarioOnDrive.Tests
                 "$strList = '914D_Structures.csv';\n");
             addText("str", @"Scenarios\nanakuro\KTKH\914D_Structures.csv",
                 "BveTs Structure List 2.00\n" +
-                "a, structures\\KEIKYU_mike\\Train\\1000SUS\\M1'.x # note\n" +
-                "b, structures\\KEIKYU_mike\\Train\\hokusou7500\\M1'_3050.x;semi\n" +
-                "c, structures\\KEIKYU_mike\\Train\\hokusou7500\\M1'_3050u.x, extra\n" +
-                "d, structures\\KEIKYU_mike\\Train\\hokusou7500\\M1'_3000.x\n");
+                "a, structures\\KEIKYU_mike\\Train\\1000SUS\\M1'.x,,,\n" +
+                "b, structures\\KEIKYU_mike\\Train\\hokusou7500\\M1'_3050.x # trailing comment\n" +
+                "c, structures\\KEIKYU_mike\\Train\\hokusou7500\\M1'_3050u.x;semi\n" +
+                "d, structures\\KEIKYU_mike\\Train\\hokusou7500\\M1'_3000.x,,,\n");
             addBin("x1", @"Scenarios\nanakuro\KTKH\structures\KEIKYU_mike\Train\1000SUS\M1'.x");
             addBin("x2", @"Scenarios\nanakuro\KTKH\structures\KEIKYU_mike\Train\hokusou7500\M1'_3050.x");
             addBin("x3", @"Scenarios\nanakuro\KTKH\structures\KEIKYU_mike\Train\hokusou7500\M1'_3050u.x");
             addBin("x4", @"Scenarios\nanakuro\KTKH\structures\KEIKYU_mike\Train\hokusou7500\M1'_3000.x");
 
-            addText("tsutei", @"Scenarios\nanakuro\KTKH\tsutei_kido2.txt",
-                "BveTs Map 2.02\n" +
-                "Train.Add('t1', $trainDir + '\\T-tsutei.txt', 'tr1', 1);\n");
-            addText("ttsutei", @"Scenarios\nanakuro\KTKH\T-tsutei.txt", "BveTs Train 1.00\n");
+            // Exact real-world layout from nanakuro_KTKH:
+            // tsutei_senbetsu\tsutei_kido2.txt references 'T-tsutei.txt' (and BOTH KTKH\ and tsutei_senbetsu\ have a copy).
+            // BVE5/6 expands `include` into Map.txt, so KTKH\T-tsutei.txt MUST win.
+            addText("tsutei", @"Scenarios\nanakuro\KTKH\tsutei_senbetsu\tsutei_kido2.txt",
+                "BveTs Map 2.00:shift_jis\n" +
+                "Train.Add('kd101', $trainDir + '\\T-tsutei.txt', 'KK35_2', -1);\n" +
+                "Train.Add('fb1', 'T-only-sub.txt', 'KK35_2', -1);\n");
+            addText("ttsutei_root", @"Scenarios\nanakuro\KTKH\T-tsutei.txt", "BveTs Train 1.00\n");
+            addText("ttsutei_sub", @"Scenarios\nanakuro\KTKH\tsutei_senbetsu\T-tsutei.txt", "BveTs Train 1.00\n");
+            addText("tonlysub", @"Scenarios\nanakuro\KTKH\tsutei_senbetsu\T-only-sub.txt", "BveTs Train 1.00\n");
+            addText("tkawasaki", @"Scenarios\nanakuro\KTKH\tsutei_kawasaki.txt", "BveTs Map 2.00\n");
 
             addText("rh1", @"Scenarios\nanakuro\KTKH\rebind_holder.txt", "BveTs Map 2.02\nStructure.Load($partFile);\n");
             addText("rh2", @"Scenarios\nanakuro\KTKH\rebind_holder2.txt", "BveTs Map 2.02\nStructure.Load($partFile);\n");
@@ -632,7 +640,11 @@ namespace ScenarioOnDrive.Tests
             AssertContainsPath(paths, @"Scenarios\nanakuro\KTKH\structures\KEIKYU_mike\Train\hokusou7500\M1'_3050.x", "M1'_3050.x resolved");
             AssertContainsPath(paths, @"Scenarios\nanakuro\KTKH\structures\KEIKYU_mike\Train\hokusou7500\M1'_3050u.x", "M1'_3050u.x resolved");
             AssertContainsPath(paths, @"Scenarios\nanakuro\KTKH\structures\KEIKYU_mike\Train\hokusou7500\M1'_3000.x", "M1'_3000.x resolved");
-            AssertContainsPath(paths, @"Scenarios\nanakuro\KTKH\T-tsutei.txt", "T-tsutei.txt resolved via parent $trainDir");
+            AssertContainsPath(paths, @"Scenarios\nanakuro\KTKH\T-tsutei.txt", "T-tsutei.txt resolved relative to root Map.txt");
+            AssertNotContainsPath(paths, @"Scenarios\nanakuro\KTKH\tsutei_senbetsu\T-tsutei.txt", "Subfolder duplicate not picked over root Map.txt target");
+            AssertContainsPath(paths, @"Scenarios\nanakuro\KTKH\tsutei_senbetsu\T-only-sub.txt", "Fallback resolves file only under included map folder");
+            AssertTrue(res.Warnings.Any(w => w.Contains("T-only-sub.txt")), "Fallback emits diagnostic warning");
+            AssertContainsPath(paths, @"Scenarios\nanakuro\KTKH\tsutei_kawasaki.txt", "include without space resolved");
             AssertContainsPath(paths, @"Scenarios\nanakuro\KTKH\after_rebind_A.csv", "Ordered rebind A resolved");
             AssertContainsPath(paths, @"Scenarios\nanakuro\KTKH\after_rebind_B.csv", "Ordered rebind B resolved");
             AssertContainsPath(paths, @"Scenarios\nanakuro\KTKH\T-multi.txt", "Multi-line Train.Add with ) in key and inline $ml resolved");
