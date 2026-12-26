@@ -59,17 +59,16 @@ jobs:
 
           $pluginOut = "src\ScenarioOnDrive.Plugin\bin\Release\net48"
           $helperOut = "src\ScenarioOnDrive.Helper\bin\Release\net48"
-          $setupExeSrc = "src\ScenarioOnDrive.Setup\bin\Release\net48\ScenarioOnDrive.Setup.exe"
-
-          if (-not (Test-Path $setupExeSrc)) {
-            throw "Setup.exe not found: $setupExeSrc"
-          }
-          $payloadOut = & $setupExeSrc --list-payload 2>&1
-          $payloadCode = $LASTEXITCODE
+          $setupExeSrc = Resolve-Path "src\ScenarioOnDrive.Setup\bin\Release\net48\ScenarioOnDrive.Setup.exe"
+          Write-Host "Setup.exe size: $((Get-Item $setupExeSrc).Length) bytes"
+          $outFile = Join-Path $env:RUNNER_TEMP "setup-payload-out.txt"
+          $errFile = Join-Path $env:RUNNER_TEMP "setup-payload-err.txt"
+          $proc = Start-Process -FilePath $setupExeSrc -ArgumentList '--list-payload' -Wait -PassThru -NoNewWindow -RedirectStandardOutput $outFile -RedirectStandardError $errFile
           Write-Host "Setup.exe embedded payload:"
-          $payloadOut | ForEach-Object { Write-Host "  $_" }
-          if ($payloadCode -ne 0) {
-            throw "Setup.exe payload verification failed ($payloadCode)"
+          if (Test-Path $outFile) { Get-Content $outFile | ForEach-Object { Write-Host "  $_" } }
+          if (Test-Path $errFile) { Get-Content $errFile | ForEach-Object { Write-Error $_ } }
+          if ($proc.ExitCode -ne 0) {
+            throw "Setup.exe payload verification failed ($($proc.ExitCode))"
           }
 
           $setupName = "ScenarioOnDrive-$tag-Setup.exe"

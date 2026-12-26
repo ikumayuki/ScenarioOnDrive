@@ -44,9 +44,11 @@ jobs:
       - name: Verify Setup.exe embedded payload
         shell: pwsh
         run: |
-          $setupExe = "src\ScenarioOnDrive.Setup\bin\Release\net48\ScenarioOnDrive.Setup.exe"
-          if (-not (Test-Path $setupExe)) { throw "Setup.exe not found: $setupExe" }
-          $out = & $setupExe --list-payload 2>&1
-          $code = $LASTEXITCODE
-          $out | ForEach-Object { Write-Host $_ }
-          if ($code -ne 0) { throw "Setup.exe payload verification failed ($code)" }
+          $setupExe = Resolve-Path "src\ScenarioOnDrive.Setup\bin\Release\net48\ScenarioOnDrive.Setup.exe"
+          Write-Host "Setup.exe size: $((Get-Item $setupExe).Length) bytes"
+          $outFile = Join-Path $env:RUNNER_TEMP "setup-payload-out.txt"
+          $errFile = Join-Path $env:RUNNER_TEMP "setup-payload-err.txt"
+          $proc = Start-Process -FilePath $setupExe -ArgumentList '--list-payload' -Wait -PassThru -NoNewWindow -RedirectStandardOutput $outFile -RedirectStandardError $errFile
+          if (Test-Path $outFile) { Get-Content $outFile | ForEach-Object { Write-Host "  $_" } }
+          if (Test-Path $errFile) { Get-Content $errFile | ForEach-Object { Write-Error $_ } }
+          if ($proc.ExitCode -ne 0) { throw "Setup.exe payload verification failed ($($proc.ExitCode))" }
